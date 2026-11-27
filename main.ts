@@ -1,10 +1,9 @@
-// main.ts — the program the harness runs (node22). It reads every case from
-// /input/cases.json (MAKEFUN_INPUT_DIR outside a container), answers each one
-// alone with run() from solve.js, and writes /output/answers.json
-// (MAKEFUN_OUTPUT_DIR outside a container): a JSON array of the answers, one
-// per case and in the cases' order.
+// main.ts — the program the harness runs (node22). It answers every case
+// in /input/cases.json (MAKEFUN_INPUT_DIR outside a container) and writes
+// /output/answers.json (MAKEFUN_OUTPUT_DIR outside a container): a JSON
+// array of the answers, one per case and in the cases' order. The whole
+// file pipeline runs inside the native engine via runFile().
 
-import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setFlagsFromString } from 'node:v8';
 
@@ -14,12 +13,11 @@ import { setFlagsFromString } from 'node:v8';
 setFlagsFromString('--no-incremental-marking');
 
 /** solve.js, imported by its URL (a .js module carries no types) and typed by its contract. */
-const { run } = (await import(new URL('./solve.js', import.meta.url).href)) as { run: (input: unknown) => unknown };
+const { runFile } = (await import(new URL('./solve.js', import.meta.url).href)) as {
+  runFile: (inputPath: string, outputPath: string) => number;
+};
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const cases = JSON.parse(readFileSync(join(INPUT_DIR, 'cases.json'), 'utf8')) as { id: string; input: unknown }[];
-const answers: unknown[] = [];
-for (const c of cases) answers.push(run(c.input));
-writeFileSync(join(OUTPUT_DIR, 'answers.json'), JSON.stringify(answers));
+runFile(join(INPUT_DIR, 'cases.json'), join(OUTPUT_DIR, 'answers.json'));

@@ -6,6 +6,7 @@
 // the answer is byte-for-byte the reference output.
 
 import { createRequire } from 'node:module';
+import { readFileSync, writeFileSync } from 'node:fs';
 
 import { internLines } from './src/lines.js';
 import { solidAnchors } from './src/anchors.js';
@@ -14,14 +15,17 @@ import { buildPatch } from './src/patch.js';
 
 /** Native engine, when the addon loads; null otherwise (pure JS then). */
 let nativeRun = null;
+let nativeRunFile = null;
 try {
   const require = createRequire(import.meta.url);
   const native = require('./src/native/diff_addon.node');
-  if (native !== null && typeof native === 'object' && typeof native.run === 'function') {
-    nativeRun = native.run;
+  if (native !== null && typeof native === 'object') {
+    if (typeof native.run === 'function') nativeRun = native.run;
+    if (typeof native.runFile === 'function') nativeRunFile = native.runFile;
   }
 } catch {
   nativeRun = null;
+  nativeRunFile = null;
 }
 
 /** Line count of a text: its '\n's, plus one when it is non-empty and does not end in one. */
@@ -110,4 +114,30 @@ export function run(input) {
     }
   }
   return runJs(old, nw);
+}
+
+/** The pure-JS file pipeline (fallback when the native engine is absent). */
+function runFileJs(inputPath, outputPath) {
+  const cases = JSON.parse(readFileSync(inputPath, 'utf8'));
+  const answers = [];
+  for (const c of cases) answers.push(run(c.input));
+  writeFileSync(outputPath, JSON.stringify(answers));
+  return answers.length;
+}
+
+/**
+ * Answer every case in the JSON file at inputPath and write the JSON
+ * array of answers to outputPath. The native engine does the whole
+ * file in C++ when it loads; otherwise the JS pipeline above runs.
+ * Returns the number of cases answered.
+ */
+export function runFile(inputPath, outputPath) {
+  if (nativeRunFile !== null) {
+    try {
+      return nativeRunFile(inputPath, outputPath);
+    } catch {
+      // The native file pipeline failed; fall through to the JS one.
+    }
+  }
+  return runFileJs(inputPath, outputPath);
 }
