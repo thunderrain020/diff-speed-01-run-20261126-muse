@@ -11,10 +11,14 @@ much faster than the house baseline.
 
 ## Result
 
-| Set | Baseline (makefun-diff 1.0.0) | This entry | V4 |
-| --- | --- | --- | --- |
-| Kit practice, 4 cases, warm `runFile()` total CPU | ~1,700 ms | **~37 ms** (median of 9 runs) | ~40 ms |
-| Kit practice, 4 cases, cold `node main.ts` total CPU | — | **~286 ms** (median, fresh process per run) | ~209 ms |
+| Set | Baseline (makefun-diff 1.0.0) | This entry | V5 | V4 |
+| --- | --- | --- | --- | --- |
+| Kit practice, 4 cases, warm `runFile()` total CPU | ~1,700 ms | **~48 ms** (median of 7 runs) | ~46 ms | ~40 ms |
+| Kit practice, 4 cases, cold `node main.ts` total CPU | — | **~320 ms** (median of 10 fresh-process runs; bare `node -e ""` ~99 ms, so ~221 ms above bare node) | ~295 ms | ~209 ms |
+
+V6 is slower than V5 on both measures: the warm and cold targets
+(<= 8 ms warm, <= 25 ms above bare node) were not met. The numbers above
+are the measured result, not a claim.
 
 Correctness: **628 cases, 0 mismatches** against the reference
 (`scripts/benchmark.ts`): the 4 practice cases, 24 freshly generated cases

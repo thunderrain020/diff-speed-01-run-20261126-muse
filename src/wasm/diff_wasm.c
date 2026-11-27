@@ -120,8 +120,8 @@ size_t strlen(const char *s) {
 // so 32 MB per region is a wide margin. Anything bigger falls back to
 // the JS pipeline (run_file returns -1).
 
-#define INPUT_CAP (32u * 1024u * 1024u)
-#define OUTPUT_CAP (32u * 1024u * 1024u)
+#define INPUT_CAP (16u * 1024u * 1024u)
+#define OUTPUT_CAP (16u * 1024u * 1024u)
 #define SCRATCH_CAP (32u * 1024u * 1024u)
 
 static uint8_t g_input[INPUT_CAP];
@@ -415,6 +415,7 @@ typedef struct {
   uint32_t len;
   uint8_t bare;
   uint8_t pad[3];
+  uint64_t hash;  // 64-bit hash of the raw span bytes (precomputed in scanRawSpan)
 } RawLine;
 
 typedef struct {
@@ -530,10 +531,13 @@ static bool splitLinesInto(const uint16_t *s, size_t n, Line **lines, size_t *nL
   return true;
 }
 
-// Scan a raw JSON string span into lines. A line's raw span is [start, end)
-// where end is just before the "\n" escape pair (or the span end for a bare
-// line). Returns false when the span contains a forbidden escape (\u, \/, \b,
-// \f as a real escape) or on allocation failure — the caller must use the
+// Scan a raw JSON string span into lines, in ONE v128 pass: find real
+// "\n" boundaries, reject forbidden escapes (\u, \/, \b, \f as real
+// escapes), and precompute each line's 64-bit hash (stored in RawLine.hash)
+// so interning never re-reads the line bytes to hash them. A line's raw
+// span is [start, end) where end is just before the "\n" escape pair (or
+// the span end for a bare line). Returns false when the span contains a
+// forbidden escape or on allocation failure — the caller must use the
 // fallback path then. On success fills lines[] and sets *nLines; *bare is
 // true when the text's last line is unterminated.
 static bool scanRawSpan(const uint8_t *s, size_t len, RawLine **lines, size_t *nLines,
@@ -541,34 +545,69 @@ static bool scanRawSpan(const uint8_t *s, size_t len, RawLine **lines, size_t *n
   *nLines = 0;
   *bare = false;
   size_t lineStart = 0;
-  size_t pos = 0;
-  while (pos < len) {
-    const uint8_t *hit = (const uint8_t *)memchr(s + pos, '\\', len - pos);
-    if (!hit) break;
-    size_t i = (size_t)(hit - s);
-    if (i + 1 >= len) break;
-    uint8_t e = s[i + 1];
-    size_t run = 1;
-    size_t j = i;
-    while (j > 0 && s[j - 1] == '\\') {
-      run++;
-      j--;
+  const v128_t bsWant = wasm_i8x16_splat((int8_t)0x5C);
+  size_t i = 0;
+  while (i + 16 <= len) {
+    v128_t v = wasm_v128_load(s + i);
+    int mask = wasm_i8x16_bitmask(wasm_i8x16_eq(v, bsWant));
+    if (mask == 0) {
+      i += 16;
+      continue;
     }
-    bool odd = (run & 1) != 0;
-    if (odd && (e == 'u' || e == '/' || e == 'b' || e == 'f')) return false;
-    if (odd && e == 'n') {
-      RawLine *nl = (RawLine *)growBuf(*lines, cap, *nLines + 1, sizeof(RawLine));
-      if (!nl) return false;
-      *lines = nl;
-      (*lines)[*nLines].start = (uint32_t)lineStart;
-      (*lines)[*nLines].len = (uint32_t)(i - lineStart);
-      (*lines)[*nLines].bare = 0;
-      (*nLines)++;
-      lineStart = i + 2;
-      pos = i + 2;
-    } else {
-      pos = i + 2;
+    while (mask != 0) {
+      unsigned bit = (unsigned)__builtin_ctz((unsigned)mask);
+      size_t p = i + bit;
+      mask &= mask - 1;
+      if (p + 1 >= len) break;
+      uint8_t e = s[p + 1];
+      size_t run = 1;
+      size_t j = p;
+      while (j > 0 && s[j - 1] == '\\') {
+        run++;
+        j--;
+      }
+      bool odd = (run & 1) != 0;
+      if (odd && (e == 'u' || e == '/' || e == 'b' || e == 'f')) return false;
+      if (odd && e == 'n') {
+        RawLine *nl = (RawLine *)growBuf(*lines, cap, *nLines + 1, sizeof(RawLine));
+        if (!nl) return false;
+        *lines = nl;
+        (*lines)[*nLines].start = (uint32_t)lineStart;
+        (*lines)[*nLines].len = (uint32_t)(p - lineStart);
+        (*lines)[*nLines].bare = 0;
+        (*lines)[*nLines].hash = hashBytes(s + lineStart, p - lineStart, false);
+        (*nLines)++;
+        lineStart = p + 2;
+      }
     }
+    i += 16;
+  }
+  while (i < len) {
+    if (s[i] == '\\' && i + 1 < len) {
+      uint8_t e = s[i + 1];
+      size_t run = 1;
+      size_t j = i;
+      while (j > 0 && s[j - 1] == '\\') {
+        run++;
+        j--;
+      }
+      bool odd = (run & 1) != 0;
+      if (odd && (e == 'u' || e == '/' || e == 'b' || e == 'f')) return false;
+      if (odd && e == 'n') {
+        RawLine *nl = (RawLine *)growBuf(*lines, cap, *nLines + 1, sizeof(RawLine));
+        if (!nl) return false;
+        *lines = nl;
+        (*lines)[*nLines].start = (uint32_t)lineStart;
+        (*lines)[*nLines].len = (uint32_t)(i - lineStart);
+        (*lines)[*nLines].bare = 0;
+        (*lines)[*nLines].hash = hashBytes(s + lineStart, i - lineStart, false);
+        (*nLines)++;
+        lineStart = i + 2;
+        i += 2;
+        continue;
+      }
+    }
+    i++;
   }
   if (lineStart < len) {
     RawLine *nl = (RawLine *)growBuf(*lines, cap, *nLines + 1, sizeof(RawLine));
@@ -577,6 +616,7 @@ static bool scanRawSpan(const uint8_t *s, size_t len, RawLine **lines, size_t *n
     (*lines)[*nLines].start = (uint32_t)lineStart;
     (*lines)[*nLines].len = (uint32_t)(len - lineStart);
     (*lines)[*nLines].bare = 1;
+    (*lines)[*nLines].hash = hashBytes(s + lineStart, len - lineStart, true);
     (*nLines)++;
     *bare = true;
   }
@@ -715,10 +755,11 @@ static bool internMiddleU16(Arena *ar, int32_t oLo, int32_t oHi, int32_t nLo, in
 }
 
 // Intern one raw line into the table; returns its dense id, or -1.
+// Uses the line's precomputed hash (scanRawSpan) — never re-hashes.
 static int32_t internOneRaw(Arena *ar, const uint8_t *span, const RawLine *lines, int32_t idx,
                             uint8_t textId, uint32_t mask) {
   const RawLine *ln = &lines[idx];
-  uint64_t h = hashBytes(span + ln->start, ln->len, ln->bare != 0) & mask;
+  uint64_t h = ln->hash & mask;
   while (true) {
     if (ar->tabGen[h] != ar->tabGenCur) {
       ar->tabGen[h] = ar->tabGenCur;
@@ -784,28 +825,30 @@ static bool internMiddleRaw(Arena *ar, const uint8_t *rawOld, const uint8_t *raw
     if (id < 0) return false;
     ar->oldIds[i] = id;
   }
-  // B-Follows-A lockstep on raw spans.
+  // B-Follows-A lockstep on raw spans. The precomputed line hashes reject
+  // non-matching lines without touching their bytes; only a hash+len match
+  // pays for a memcmp verification.
   int32_t c = 0;
   for (int32_t j = 0; j < nN; j++) {
     const RawLine *ln = &ar->newRLines[nLo + j];
     bool assigned = false;
     if (c < oN) {
       const RawLine *ol = &ar->oldRLines[oLo + c];
-      if (ol->len == ln->len && ol->bare == ln->bare &&
+      if (ol->hash == ln->hash && ol->len == ln->len && ol->bare == ln->bare &&
           memcmp(rawOld + ol->start, rawNew + ln->start, ln->len) == 0) {
         ar->newIds[j] = ar->oldIds[c];
         c++;
         assigned = true;
       } else if (c + 1 < oN) {
         const RawLine *ol2 = &ar->oldRLines[oLo + c + 1];
-        if (ol2->len == ln->len && ol2->bare == ln->bare &&
+        if (ol2->hash == ln->hash && ol2->len == ln->len && ol2->bare == ln->bare &&
             memcmp(rawOld + ol2->start, rawNew + ln->start, ln->len) == 0) {
           ar->newIds[j] = ar->oldIds[c + 1];
           c += 2;
           assigned = true;
         } else if (c + 2 < oN) {
           const RawLine *ol3 = &ar->oldRLines[oLo + c + 2];
-          if (ol3->len == ln->len && ol3->bare == ln->bare &&
+          if (ol3->hash == ln->hash && ol3->len == ln->len && ol3->bare == ln->bare &&
               memcmp(rawOld + ol3->start, rawNew + ln->start, ln->len) == 0) {
             ar->newIds[j] = ar->oldIds[c + 2];
             c += 3;
@@ -1326,22 +1369,31 @@ static bool buildPatchU16(Arena *ar, int32_t n, int32_t m, const Run *runs, size
 // two bytes \ n; a bare last line is followed by % \ n.
 
 // Emit one patch run as JSON: op + raw slices, each line followed by \n
-// (escaped), and a bare last line followed by % \n.
+// (escaped), and a bare last line followed by % \n. Bulk: one bounds
+// check for the whole run, then direct pointer writes (no per-line calls).
 static bool emitRunRaw(Arena *ar, uint8_t op, const uint8_t *span, const RawLine *lines,
                        int32_t a, int32_t b, bool textBare, int32_t totalLines) {
+  (void)ar;
   if (b <= a) return true;
+  size_t total = 0;
+  for (int32_t i = a; i < b; i++) total += 1 + (size_t)lines[i].len + 2;
+  if (textBare && b == totalLines) total += 3;
+  if (g_out_len + total > OUTPUT_CAP) return false;
+  uint8_t *dst = g_output + g_out_len;
   for (int32_t i = a; i < b; i++) {
-    if (!outByte(op)) return false;
     const RawLine *ln = &lines[i];
-    if (!outBytes(span + ln->start, ln->len)) return false;
-    if (!outByte((uint8_t)'\\')) return false;
-    if (!outByte((uint8_t)'n')) return false;
+    *dst++ = op;
+    memcpy(dst, span + ln->start, ln->len);
+    dst += ln->len;
+    *dst++ = (uint8_t)'\\';
+    *dst++ = (uint8_t)'n';
   }
   if (textBare && b == totalLines) {
-    if (!outByte((uint8_t)'%')) return false;
-    if (!outByte((uint8_t)'\\')) return false;
-    if (!outByte((uint8_t)'n')) return false;
+    *dst++ = (uint8_t)'%';
+    *dst++ = (uint8_t)'\\';
+    *dst++ = (uint8_t)'n';
   }
+  g_out_len += total;
   return true;
 }
 
