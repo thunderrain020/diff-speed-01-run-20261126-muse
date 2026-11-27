@@ -1,78 +1,188 @@
-// Native implementation of the diff pipeline (N-API, node_api.h), pure C11.
-// No libstdc++, no std::vector, no malloc per line: one reusable flat arena.
-// Works on UTF-16 code units for the fallback path (exactly matching the JS
-// strings' semantics) and on raw JSON bytes for the fast path (zero-copy:
-// the JSON-escaped line slices are diffed and copied in place, never
-// unescaped or re-escaped). The JS wrapper (solve.js) falls back to the
-// pure-JS pipeline when this module cannot be loaded. runFile() runs the
-// whole file pipeline in C (mmap + JSON scan + diff + direct JSON output).
+// diff_wasm.c — the diff engine for the make.fun diff-speed entry, as
+// WebAssembly (wasm32, SIMD128, bulk memory, no libc, no N-API).
+//
+// The host (solve.js) copies the whole cases.json into linear memory,
+// calls run_file(), and reads answers.json back out of linear memory.
+// The engine diffs directly on the raw JSON bytes: the JSON-escaped line
+// slices are compared and copied in place, never unescaped or re-escaped.
+// A case whose JSON spans contain \u / \/ / \b / \f escapes falls back to
+// the exact decode path (UTF-16, matching JSON.parse and JSON.stringify).
+//
+// Algorithm (the reference rule, see the kit's makefun-diff header):
+// lines are cut after every \n; the common line prefix is kept, then the
+// common line suffix of what is left; between them Myers's greedy search
+// from the first lines, keeping on each diagonal the path reaching furthest
+// into the old text, deletion winning ties, never past either end, no edge
+// pruning, following every run of equal lines as far as it goes; the first
+// path to reach both ends is the script. The patch lists hunks with up to
+// 3 context lines and merges runs at most 6 kept lines apart.
+//
+// This file is written fresh in this session. It is the source the .wasm
+// binary in src/wasm_bytes.js is compiled from.
 
-#define NAPI_VERSION 8
-#include <node_api.h>
-
-#include <immintrin.h>
-#include <nmmintrin.h>
-
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-#include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
-#include <string.h>
+#include <stddef.h>
+#include <wasm_simd128.h>
 
-// ---------- runtime SIMD dispatch ----------
+// ---------- freestanding libc shims (SIMD128) ----------
+// clang -nostdlib -fno-builtin: these are the only definitions the linker
+// sees, so any memcpy/memset/memcmp/memchr call the compiler emits (or
+// this file makes) resolves here. All of them run on 16-byte v128 chunks.
 
-static bool g_hasAvx2 = false;
-static bool g_simdInit = false;
-
-static void initSimd(void) {
-  if (g_simdInit) return;
-  g_simdInit = true;
-#if defined(__GNUC__)
-  __builtin_cpu_init();
-  g_hasAvx2 = __builtin_cpu_supports("avx2") != 0;
-#endif
+void *memcpy(void *d, const void *s, size_t n) {
+  uint8_t *dst = (uint8_t *)d;
+  const uint8_t *src = (const uint8_t *)s;
+  while (n >= 16) {
+    wasm_v128_store(dst, wasm_v128_load(src));
+    dst += 16;
+    src += 16;
+    n -= 16;
+  }
+  while (n > 0) {
+    *dst++ = *src++;
+    n--;
+  }
+  return d;
 }
 
-// ---------- small utils ----------
+void *memset(void *d, int c, size_t n) {
+  uint8_t *dst = (uint8_t *)d;
+  v128_t v = wasm_i8x16_splat((int8_t)c);
+  while (n >= 16) {
+    wasm_v128_store(dst, v);
+    dst += 16;
+    n -= 16;
+  }
+  while (n > 0) {
+    *dst++ = (uint8_t)c;
+    n--;
+  }
+  return d;
+}
 
-static uint32_t nextPow2(uint32_t n) {
-  uint32_t p = 1;
-  while (p < n) p <<= 1;
+int memcmp(const void *a, const void *b, size_t n) {
+  const uint8_t *x = (const uint8_t *)a;
+  const uint8_t *y = (const uint8_t *)b;
+  while (n >= 16) {
+    v128_t va = wasm_v128_load(x);
+    v128_t vb = wasm_v128_load(y);
+    int mask = wasm_i8x16_bitmask(wasm_i8x16_eq(va, vb));
+    if (mask != 0xFFFF) {
+      unsigned bit = (unsigned)__builtin_ctz((unsigned)~(unsigned)mask & 0xFFFFu);
+      return (int)x[bit] - (int)y[bit];
+    }
+    x += 16;
+    y += 16;
+    n -= 16;
+  }
+  while (n > 0) {
+    if (*x != *y) return (int)*x - (int)*y;
+    x++;
+    y++;
+    n--;
+  }
+  return 0;
+}
+
+void *memchr(const void *s, int c, size_t n) {
+  const uint8_t *p = (const uint8_t *)s;
+  v128_t want = wasm_i8x16_splat((int8_t)c);
+  while (n >= 16) {
+    v128_t v = wasm_v128_load(p);
+    int mask = wasm_i8x16_bitmask(wasm_i8x16_eq(v, want));
+    if (mask != 0) {
+      unsigned bit = (unsigned)__builtin_ctz((unsigned)mask);
+      return (void *)(p + bit);
+    }
+    p += 16;
+    n -= 16;
+  }
+  while (n > 0) {
+    if (*p == (uint8_t)c) return (void *)p;
+    p++;
+    n--;
+  }
+  return 0;
+}
+
+size_t strlen(const char *s) {
+  size_t n = 0;
+  while (s[n] != 0) n++;
+  return n;
+}
+
+// ---------- linear-memory layout ----------
+// Three fixed regions in linear memory. The host copies the input into
+// g_input, calls run_file(len), and reads the output from g_output.
+// g_scratch is a bump heap for per-case tables, reset after each case.
+// Sizes: the practice file is 8.2 MB; the hidden set is the same shape,
+// so 32 MB per region is a wide margin. Anything bigger falls back to
+// the JS pipeline (run_file returns -1).
+
+#define INPUT_CAP (32u * 1024u * 1024u)
+#define OUTPUT_CAP (32u * 1024u * 1024u)
+#define SCRATCH_CAP (32u * 1024u * 1024u)
+
+static uint8_t g_input[INPUT_CAP];
+static uint8_t g_output[OUTPUT_CAP];
+static uint8_t g_scratch[SCRATCH_CAP];
+static size_t g_scratch_top = 0;
+static size_t g_out_len = 0;
+
+// Bump allocator over g_scratch. Returns NULL when out of space (the
+// caller reports failure and the host falls back to JS).
+static void *balloc(size_t n) {
+  n = (n + 15) & ~(size_t)15;
+  if (g_scratch_top + n > SCRATCH_CAP) return NULL;
+  void *p = g_scratch + g_scratch_top;
+  g_scratch_top += n;
   return p;
 }
 
-// Growable buffer helper: returns the (possibly reallocated) pointer.
+static size_t bmark(void) { return g_scratch_top; }
+static void breset(size_t mark) { g_scratch_top = mark; }
+
+// Growable buffer helper over the bump heap: returns the (possibly
+// reallocated) pointer, or NULL on failure. The old block is abandoned
+// (reclaimed by the per-case reset), so growth is cheap. The newly grown
+// region is zeroed, so the hash table's generation counters never read
+// stale values from a previous case.
 static void *growBuf(void *p, size_t *cap, size_t need, size_t elem) {
   if (*cap >= need) return p;
+  size_t oldCap = *cap;
   size_t nc = *cap ? *cap : 64;
   while (nc < need) nc <<= 1;
-  void *q = realloc(p, nc * elem);
-  if (!q) abort();
+  void *q = balloc(nc * elem);
+  if (!q) return NULL;
+  if (p != NULL && oldCap > 0) memcpy(q, p, oldCap * elem);
+  memset((uint8_t *)q + oldCap * elem, 0, (nc - oldCap) * elem);
   *cap = nc;
   return q;
 }
 
-// 64-bit hash over a byte span. Hardware CRC32 (SSE4.2) over 8-byte chunks,
-// then a final multiply for spread. Verification is exact, so the hash is
-// only a distributor.
+// ---------- 64-bit hash ----------
+// v128 XOR-fold over 16-byte chunks with a per-chunk multiply for spread,
+// then a final avalanche. The hash is only a distributor: line equality
+// is always verified by memcmp, so any distribution is exact.
+
 static uint64_t hashBytes(const uint8_t *b, size_t n, bool bare) {
-  uint32_t crc = 0;
+  v128_t acc = wasm_i64x2_splat(0);
+  const v128_t mul = wasm_i64x2_splat((int64_t)0x9E3779B97F4A7C15ULL);
   size_t i = 0;
-  while (i + 8 <= n) {
-    uint64_t x;
-    memcpy(&x, b + i, 8);
-    crc = (uint32_t)_mm_crc32_u64(crc, x);
-    i += 8;
+  while (i + 16 <= n) {
+    v128_t chunk = wasm_v128_load(b + i);
+    acc = wasm_i64x2_mul(wasm_v128_xor(acc, chunk), mul);
+    i += 16;
   }
+  uint64_t h = (uint64_t)wasm_i64x2_extract_lane(acc, 0) ^
+               (uint64_t)wasm_i64x2_extract_lane(acc, 1) ^
+               ((uint64_t)n * 0x9E3779B97F4A7C15ULL);
   while (i < n) {
-    crc = _mm_crc32_u8(crc, b[i]);
+    h ^= (uint64_t)b[i] * 0x100000001B3ULL;
+    h *= 0x9E3779B97F4A7C15ULL;
     i++;
   }
-  uint64_t h = (uint64_t)crc ^ ((uint64_t)n * 0x9E3779B97F4A7C15ULL);
   h ^= h >> 33;
   h *= 0xFF51AFD7ED558CCDULL;
   h ^= h >> 33;
@@ -80,79 +190,126 @@ static uint64_t hashBytes(const uint8_t *b, size_t n, bool bare) {
   return h;
 }
 
-// 64-bit hash over a UTF-16 span (read as bytes; the byte form is injective
-// over code units). Same construction as hashBytes.
+// 64-bit hash over a UTF-16 span (read as bytes; the byte form is
+// injective over code units). Same construction as hashBytes.
 static uint64_t hashU16(const uint16_t *p, size_t nUnits, bool bare) {
   return hashBytes((const uint8_t *)p, nUnits * 2, bare);
 }
 
-// ---------- raw-byte common prefix / suffix (AVX2 memcmp) ----------
+// ---------- v128 common prefix / suffix ----------
 
-// Longest common prefix of a[0..na) and b[0..nb), in bytes. AVX2 path
-// (32 bytes/compare) when available, else scalar.
-__attribute__((target("avx2"))) static size_t commonPrefixRawAvx2(const uint8_t *a, const uint8_t *b, size_t n) {
+// Longest common prefix of a[0..n) and b[0..n), in bytes.
+static size_t commonPrefixRaw(const uint8_t *a, const uint8_t *b, size_t n) {
   size_t i = 0;
-  while (i + 32 <= n) {
-    __m256i va = _mm256_loadu_si256((const __m256i *)(a + i));
-    __m256i vb = _mm256_loadu_si256((const __m256i *)(b + i));
-    __m256i eq = _mm256_cmpeq_epi8(va, vb);
-    uint32_t mask = (uint32_t)_mm256_movemask_epi8(eq);
-    if (mask != 0xFFFFFFFFu) {
-      uint32_t inv = ~mask;
-      unsigned bit = (unsigned)__builtin_ctz(inv);
+  while (i + 16 <= n) {
+    v128_t va = wasm_v128_load(a + i);
+    v128_t vb = wasm_v128_load(b + i);
+    int mask = wasm_i8x16_bitmask(wasm_i8x16_eq(va, vb));
+    if (mask != 0xFFFF) {
+      unsigned bit = (unsigned)__builtin_ctz((unsigned)~(unsigned)mask & 0xFFFFu);
       return i + bit;
     }
-    i += 32;
+    i += 16;
   }
   while (i < n && a[i] == b[i]) i++;
   return i;
-}
-
-static size_t commonPrefixRawScalar(const uint8_t *a, const uint8_t *b, size_t n) {
-  size_t i = 0;
-  while (i < n && a[i] == b[i]) i++;
-  return i;
-}
-
-static size_t commonPrefixRaw(const uint8_t *a, const uint8_t *b, size_t n) {
-  initSimd();
-  return g_hasAvx2 ? commonPrefixRawAvx2(a, b, n) : commonPrefixRawScalar(a, b, n);
 }
 
 // Longest common suffix of a[0..na) and b[0..nb), in bytes.
-__attribute__((target("avx2"))) static size_t commonSuffixRawAvx2(const uint8_t *a, size_t na, const uint8_t *b, size_t nb) {
+static size_t commonSuffixRaw(const uint8_t *a, size_t na, const uint8_t *b, size_t nb) {
   size_t n = na < nb ? na : nb;
   size_t i = 0;
-  while (i + 32 <= n) {
-    __m256i va = _mm256_loadu_si256((const __m256i *)(a + na - i - 32));
-    __m256i vb = _mm256_loadu_si256((const __m256i *)(b + nb - i - 32));
-    __m256i eq = _mm256_cmpeq_epi8(va, vb);
-    uint32_t mask = (uint32_t)_mm256_movemask_epi8(eq);
-    if (mask != 0xFFFFFFFFu) {
-      // Mismatch inside this 32-byte block; find the last equal byte.
-      size_t j = 32;
+  while (i + 16 <= n) {
+    v128_t va = wasm_v128_load(a + na - i - 16);
+    v128_t vb = wasm_v128_load(b + nb - i - 16);
+    int mask = wasm_i8x16_bitmask(wasm_i8x16_eq(va, vb));
+    if (mask != 0xFFFF) {
+      size_t j = 16;
       while (j > 0) {
         j--;
-        if (a[na - i - 32 + j] != b[nb - i - 32 + j]) break;
+        if (a[na - i - 16 + j] != b[nb - i - 16 + j]) break;
       }
-      return i + (31 - j);
+      return i + (15 - j);
     }
-    i += 32;
+    i += 16;
   }
   while (i < n && a[na - 1 - i] == b[nb - 1 - i]) i++;
   return i;
 }
 
-static size_t commonSuffixRawScalar(const uint8_t *a, size_t na, const uint8_t *b, size_t nb) {
+// Longest common prefix of two UTF-16 spans, in code units.
+static size_t commonPrefixU16(const uint16_t *a, const uint16_t *b, size_t n) {
+  size_t i = 0;
+  while (i + 8 <= n) {
+    v128_t va = wasm_v128_load(a + i);
+    v128_t vb = wasm_v128_load(b + i);
+    int mask = wasm_i16x8_bitmask(wasm_i16x8_eq(va, vb));
+    if (mask != 0xFF) {
+      unsigned inv = (unsigned)(~((unsigned)mask)) & 0xFFu;
+      unsigned bit = (unsigned)__builtin_ctz(inv);
+      return i + bit;
+    }
+    i += 8;
+  }
+  while (i < n && a[i] == b[i]) i++;
+  return i;
+}
+
+// Longest common suffix of two UTF-16 spans, in code units.
+static size_t commonSuffixU16(const uint16_t *a, size_t na, const uint16_t *b, size_t nb) {
   size_t n = na < nb ? na : nb;
   size_t i = 0;
+  while (i + 8 <= n) {
+    v128_t va = wasm_v128_load(a + na - i - 8);
+    v128_t vb = wasm_v128_load(b + nb - i - 8);
+    int mask = wasm_i16x8_bitmask(wasm_i16x8_eq(va, vb));
+    if (mask != 0xFF) {
+      size_t j = 8;
+      while (j > 0) {
+        j--;
+        if (a[na - i - 8 + j] != b[nb - i - 8 + j]) break;
+      }
+      return i + (7 - j);
+    }
+    i += 8;
+  }
   while (i < n && a[na - 1 - i] == b[nb - 1 - i]) i++;
   return i;
 }
 
-static size_t commonSuffixRaw(const uint8_t *a, size_t na, const uint8_t *b, size_t nb) {
-  initSimd();
-  return g_hasAvx2 ? commonSuffixRawAvx2(a, na, b, nb) : commonSuffixRawScalar(a, na, b, nb);
+// Count '\n' units in s[0..n).
+static size_t countNewlinesU16(const uint16_t *s, size_t n) {
+  size_t c = 0;
+  size_t i = 0;
+  const v128_t nl = wasm_i16x8_splat(0x000A);
+  while (i + 8 <= n) {
+    v128_t v = wasm_v128_load(s + i);
+    int mask = wasm_i16x8_bitmask(wasm_i16x8_eq(v, nl));
+    c += (size_t)__builtin_popcount((unsigned)mask);
+    i += 8;
+  }
+  while (i < n) {
+    if (s[i] == 0x000A) c++;
+    i++;
+  }
+  return c;
+}
+
+// Position of the next '\n' at or after `from` (or n if none).
+static size_t findNewlineU16(const uint16_t *s, size_t n, size_t from) {
+  size_t p = from;
+  const v128_t nl = wasm_i16x8_splat(0x000A);
+  while (p + 8 <= n) {
+    v128_t v = wasm_v128_load(s + p);
+    int mask = wasm_i16x8_bitmask(wasm_i16x8_eq(v, nl));
+    if (mask != 0) {
+      p += (size_t)__builtin_ctz((unsigned)mask);
+      return p;
+    }
+    p += 8;
+  }
+  while (p < n && s[p] != 0x000A) p++;
+  return p;
 }
 
 // ---------- raw JSON line structure ----------
@@ -165,7 +322,6 @@ static size_t commonSuffixRaw(const uint8_t *a, size_t na, const uint8_t *b, siz
 static bool isRealNewlineAt(const uint8_t *s, size_t i, size_t len) {
   if (i + 1 >= len) return false;
   if (s[i] != '\\' || s[i + 1] != 'n') return false;
-  // Count the backslash run ending at i (parity only matters).
   size_t run = 1;
   size_t j = i;
   while (j > 0 && s[j - 1] == '\\') {
@@ -194,7 +350,6 @@ static size_t countRealNewlinesRaw(const uint8_t *s, size_t start, size_t end) {
 // after its "\n" pair, or start if there is none.
 static size_t lastRealNewlineEnd(const uint8_t *s, size_t start, size_t end) {
   if (end - start < 2) return start;
-  // Scan backwards for 'n' preceded by '\\'.
   size_t i = end - 1;
   while (true) {
     if (s[i] == 'n' && i > start && s[i - 1] == '\\' && isRealNewlineAt(s, i - 1, end)) {
@@ -233,7 +388,6 @@ static bool hasForbiddenEscape(const uint8_t *s, size_t len) {
     if (i + 1 >= len) break;
     uint8_t e = s[i + 1];
     if (e == 'u' || e == '/' || e == 'b' || e == 'f') {
-      // Real escape only when the backslash run is odd.
       size_t run = 1;
       size_t j = i;
       while (j > 0 && s[j - 1] == '\\') {
@@ -247,7 +401,7 @@ static bool hasForbiddenEscape(const uint8_t *s, size_t len) {
   return false;
 }
 
-// ---------- arena (reusable flat buffers, zero malloc/free per case) ----------
+// ---------- arena (per-case tables, bump-allocated, reset per case) ----------
 
 typedef struct {
   uint32_t start;
@@ -280,64 +434,57 @@ typedef struct {
 } Change;
 
 typedef struct {
-  // decoded texts (UTF-16), reused across cases (fallback path)
   uint16_t *oldText;
   size_t oldTextLen, oldTextCap;
   uint16_t *newText;
   size_t newTextLen, newTextCap;
-  // patch output (UTF-16, fallback path)
   uint16_t *patch;
   size_t patchLen, patchCap;
-  // JSON output buffer (UTF-8 bytes)
-  uint8_t *out;
-  size_t outLen, outCap;
-  // line tables (UTF-16, fallback path)
   Line *oldLines;
   size_t oldLinesLen, oldLinesCap;
   Line *newLines;
   size_t newLinesLen, newLinesCap;
-  // raw line tables (fast path: spans into the mmap'd JSON)
   RawLine *oldRLines;
   size_t oldRLinesLen, oldRLinesCap;
   RawLine *newRLines;
   size_t newRLinesLen, newRLinesCap;
-  // interned ids
   int32_t *oldIds;
   size_t oldIdsLen, oldIdsCap;
   int32_t *newIds;
   size_t newIdsLen, newIdsCap;
-  // hash table + id info
   int32_t *tab;
   size_t tabCap;
+  uint32_t *tabGen;
+  size_t tabGenCap;
+  uint32_t tabGenCur;
   IdInfo *idInfo;
   size_t idInfoLen, idInfoCap;
   int32_t distinct;
-  // runs + trace
   Run *runs;
   size_t runsLen, runsCap;
-  // second runs buffer (small-input exact fallback)
   Run *runs2;
   size_t runs2Len, runs2Cap;
   int32_t *trace;
   size_t traceCap;
-  // anchor scratch (each buffer has its own capacity)
   int32_t *cntA, *cntB, *posB;
   size_t cntACap, cntBCap, posBCap;
   int32_t *px, *py, *bit, *lenFrom, *lx, *ly;
   size_t pxCap, pyCap, bitCap, lenFromCap, lxCap, lyCap;
   int32_t *ax, *ay;
   size_t axCap, ayCap;
-  // raw JSON spans for the fast path (kept alive by the mmap)
   const uint8_t *rawOld;
   const uint8_t *rawNew;
-  // patch hunk scratch
   Change *changes;
   size_t changesLen, changesCap;
   int32_t *hunkStart;
   size_t hunkLen, hunkCap;
 } Arena;
 
+static Arena g_arena;
+
 static void arenaClearCase(Arena *ar) {
+  ar->oldTextLen = 0;
+  ar->newTextLen = 0;
   ar->patchLen = 0;
   ar->oldLinesLen = 0;
   ar->newLinesLen = 0;
@@ -348,190 +495,24 @@ static void arenaClearCase(Arena *ar) {
   ar->idInfoLen = 0;
   ar->distinct = 0;
   ar->runsLen = 0;
+  ar->runs2Len = 0;
+  ar->changesLen = 0;
+  ar->hunkLen = 0;
 }
 
-// ---------- byte-level common prefix / suffix (UTF-16, fallback path) ----------
-
-__attribute__((target("avx2"))) static size_t commonPrefixU16Avx2(const uint16_t *a, const uint16_t *b, size_t n) {
-  size_t i = 0;
-  while (i + 16 <= n) {
-    __m256i va = _mm256_loadu_si256((const __m256i *)(a + i));
-    __m256i vb = _mm256_loadu_si256((const __m256i *)(b + i));
-    __m256i eq = _mm256_cmpeq_epi16(va, vb);
-    uint32_t mask = (uint32_t)_mm256_movemask_epi8(eq);
-    if (mask != 0xFFFFFFFFu) {
-      uint32_t inv = ~mask;
-      unsigned bit = (unsigned)__builtin_ctz(inv);
-      return i + bit / 2;
-    }
-    i += 16;
-  }
-  while (i < n && a[i] == b[i]) i++;
-  return i;
-}
-
-static size_t commonPrefixU16Sse2(const uint16_t *a, const uint16_t *b, size_t n) {
-  size_t i = 0;
-  while (i + 8 <= n) {
-    __m128i va = _mm_loadu_si128((const __m128i *)(a + i));
-    __m128i vb = _mm_loadu_si128((const __m128i *)(b + i));
-    __m128i eq = _mm_cmpeq_epi16(va, vb);
-    int mask = _mm_movemask_epi8(eq);
-    if (mask != 0xFFFF) {
-      unsigned inv = (unsigned)(~((unsigned)mask)) & 0xFFFFu;
-      unsigned bit = (unsigned)__builtin_ctz(inv);
-      return i + bit / 2;
-    }
-    i += 8;
-  }
-  while (i < n && a[i] == b[i]) i++;
-  return i;
-}
-
-static size_t commonPrefixU16(const uint16_t *a, const uint16_t *b, size_t n) {
-  initSimd();
-  return g_hasAvx2 ? commonPrefixU16Avx2(a, b, n) : commonPrefixU16Sse2(a, b, n);
-}
-
-__attribute__((target("avx2"))) static size_t commonSuffixU16Avx2(const uint16_t *a, size_t na, const uint16_t *b, size_t nb) {
-  size_t n = na < nb ? na : nb;
-  size_t i = 0;
-  while (i + 16 <= n) {
-    __m256i va = _mm256_loadu_si256((const __m256i *)(a + na - i - 16));
-    __m256i vb = _mm256_loadu_si256((const __m256i *)(b + nb - i - 16));
-    __m256i eq = _mm256_cmpeq_epi16(va, vb);
-    uint32_t mask = (uint32_t)_mm256_movemask_epi8(eq);
-    if (mask != 0xFFFFFFFFu) {
-      size_t j = 16;
-      while (j > 0) {
-        j--;
-        if (a[na - i - 16 + j] != b[nb - i - 16 + j]) break;
-      }
-      return i + (15 - j);
-    }
-    i += 16;
-  }
-  while (i < n && a[na - 1 - i] == b[nb - 1 - i]) i++;
-  return i;
-}
-
-static size_t commonSuffixU16Sse2(const uint16_t *a, size_t na, const uint16_t *b, size_t nb) {
-  size_t n = na < nb ? na : nb;
-  size_t i = 0;
-  while (i + 8 <= n) {
-    __m128i va = _mm_loadu_si128((const __m128i *)(a + na - i - 8));
-    __m128i vb = _mm_loadu_si128((const __m128i *)(b + nb - i - 8));
-    __m128i eq = _mm_cmpeq_epi16(va, vb);
-    int mask = _mm_movemask_epi8(eq);
-    if (mask != 0xFFFF) {
-      size_t j = 8;
-      while (j > 0) {
-        j--;
-        if (a[na - i - 8 + j] != b[nb - i - 8 + j]) break;
-      }
-      return i + (7 - j);
-    }
-    i += 8;
-  }
-  while (i < n && a[na - 1 - i] == b[nb - 1 - i]) i++;
-  return i;
-}
-
-static size_t commonSuffixU16(const uint16_t *a, size_t na, const uint16_t *b, size_t nb) {
-  initSimd();
-  return g_hasAvx2 ? commonSuffixU16Avx2(a, na, b, nb) : commonSuffixU16Sse2(a, na, b, nb);
-}
-
-// Count '\n' units in s[0..n).
-__attribute__((target("avx2"))) static size_t countNewlinesU16Avx2(const uint16_t *s, size_t n) {
-  size_t c = 0;
-  size_t i = 0;
-  const __m256i nl = _mm256_set1_epi16(0x000A);
-  while (i + 16 <= n) {
-    __m256i v = _mm256_loadu_si256((const __m256i *)(s + i));
-    __m256i eq = _mm256_cmpeq_epi16(v, nl);
-    uint32_t mask = (uint32_t)_mm256_movemask_epi8(eq);
-    c += (size_t)__builtin_popcount(mask) / 2;
-    i += 16;
-  }
-  while (i < n) {
-    if (s[i] == 0x000A) c++;
-    i++;
-  }
-  return c;
-}
-
-static size_t countNewlinesU16Sse2(const uint16_t *s, size_t n) {
-  size_t c = 0;
-  size_t i = 0;
-  const __m128i nl = _mm_set1_epi16(0x000A);
-  while (i + 8 <= n) {
-    __m128i v = _mm_loadu_si128((const __m128i *)(s + i));
-    __m128i eq = _mm_cmpeq_epi16(v, nl);
-    int mask = _mm_movemask_epi8(eq);
-    c += (size_t)__builtin_popcount((unsigned)mask) / 2;
-    i += 8;
-  }
-  while (i < n) {
-    if (s[i] == 0x000A) c++;
-    i++;
-  }
-  return c;
-}
-
-static size_t countNewlinesU16(const uint16_t *s, size_t n) {
-  initSimd();
-  return g_hasAvx2 ? countNewlinesU16Avx2(s, n) : countNewlinesU16Sse2(s, n);
-}
-
-// Position of the next '\n' at or after `from` (or n if none).
-__attribute__((target("avx2"))) static size_t findNewlineU16Avx2(const uint16_t *s, size_t n, size_t from) {
-  size_t p = from;
-  const __m256i nl = _mm256_set1_epi16(0x000A);
-  while (p + 16 <= n) {
-    __m256i v = _mm256_loadu_si256((const __m256i *)(s + p));
-    __m256i eq = _mm256_cmpeq_epi16(v, nl);
-    uint32_t mask = (uint32_t)_mm256_movemask_epi8(eq);
-    if (mask != 0) {
-      p += (unsigned)__builtin_ctz(mask) / 2;
-      return p;
-    }
-    p += 16;
-  }
-  while (p < n && s[p] != 0x000A) p++;
-  return p;
-}
-
-static size_t findNewlineU16Sse2(const uint16_t *s, size_t n, size_t from) {
-  size_t p = from;
-  const __m128i nl = _mm_set1_epi16(0x000A);
-  while (p + 8 <= n) {
-    __m128i v = _mm_loadu_si128((const __m128i *)(s + p));
-    __m128i eq = _mm_cmpeq_epi16(v, nl);
-    int mask = _mm_movemask_epi8(eq);
-    if (mask != 0) {
-      p += (size_t)__builtin_ctz((unsigned)mask) / 2;
-      return p;
-    }
-    p += 8;
-  }
-  while (p < n && s[p] != 0x000A) p++;
-  return p;
-}
-
-static size_t findNewlineU16(const uint16_t *s, size_t n, size_t from) {
-  initSimd();
-  return g_hasAvx2 ? findNewlineU16Avx2(s, n, from) : findNewlineU16Sse2(s, n, from);
-}
+// ---------- line splitting ----------
 
 // Split a UTF-16 text into lines: cut after every U+000A; the last segment
 // is a line only when the text does not end with U+000A (and is non-empty).
-static void splitLinesInto(const uint16_t *s, size_t n, Line **lines, size_t *nLines, size_t *cap) {
+// Returns false on allocation failure.
+static bool splitLinesInto(const uint16_t *s, size_t n, Line **lines, size_t *nLines, size_t *cap) {
   *nLines = 0;
   size_t start = 0;
   while (start < n) {
     size_t p = findNewlineU16(s, n, start);
-    *lines = (Line *)growBuf(*lines, cap, *nLines + 1, sizeof(Line));
+    Line *nl = (Line *)growBuf(*lines, cap, *nLines + 1, sizeof(Line));
+    if (!nl) return false;
+    *lines = nl;
     if (p < n) {
       (*lines)[*nLines].start = (uint32_t)start;
       (*lines)[*nLines].len = (uint32_t)(p - start);
@@ -546,16 +527,15 @@ static void splitLinesInto(const uint16_t *s, size_t n, Line **lines, size_t *nL
       start = n;
     }
   }
+  return true;
 }
-
-// ---------- raw JSON line scan (fast path) ----------
 
 // Scan a raw JSON string span into lines. A line's raw span is [start, end)
 // where end is just before the "\n" escape pair (or the span end for a bare
 // line). Returns false when the span contains a forbidden escape (\u, \/, \b,
-// \f as a real escape) — the caller must use the fallback path then.
-// On success fills lines[] and sets *nLines; *bare is true when the text's
-// last line is unterminated (non-empty and no trailing newline).
+// \f as a real escape) or on allocation failure — the caller must use the
+// fallback path then. On success fills lines[] and sets *nLines; *bare is
+// true when the text's last line is unterminated.
 static bool scanRawSpan(const uint8_t *s, size_t len, RawLine **lines, size_t *nLines,
                         size_t *cap, bool *bare) {
   *nLines = 0;
@@ -566,9 +546,8 @@ static bool scanRawSpan(const uint8_t *s, size_t len, RawLine **lines, size_t *n
     const uint8_t *hit = (const uint8_t *)memchr(s + pos, '\\', len - pos);
     if (!hit) break;
     size_t i = (size_t)(hit - s);
-    if (i + 1 >= len) break;  // trailing backslash (malformed); treat as plain
+    if (i + 1 >= len) break;
     uint8_t e = s[i + 1];
-    // True backslash-run parity at i.
     size_t run = 1;
     size_t j = i;
     while (j > 0 && s[j - 1] == '\\') {
@@ -578,7 +557,9 @@ static bool scanRawSpan(const uint8_t *s, size_t len, RawLine **lines, size_t *n
     bool odd = (run & 1) != 0;
     if (odd && (e == 'u' || e == '/' || e == 'b' || e == 'f')) return false;
     if (odd && e == 'n') {
-      *lines = (RawLine *)growBuf(*lines, cap, *nLines + 1, sizeof(RawLine));
+      RawLine *nl = (RawLine *)growBuf(*lines, cap, *nLines + 1, sizeof(RawLine));
+      if (!nl) return false;
+      *lines = nl;
       (*lines)[*nLines].start = (uint32_t)lineStart;
       (*lines)[*nLines].len = (uint32_t)(i - lineStart);
       (*lines)[*nLines].bare = 0;
@@ -590,7 +571,9 @@ static bool scanRawSpan(const uint8_t *s, size_t len, RawLine **lines, size_t *n
     }
   }
   if (lineStart < len) {
-    *lines = (RawLine *)growBuf(*lines, cap, *nLines + 1, sizeof(RawLine));
+    RawLine *nl = (RawLine *)growBuf(*lines, cap, *nLines + 1, sizeof(RawLine));
+    if (!nl) return false;
+    *lines = nl;
     (*lines)[*nLines].start = (uint32_t)lineStart;
     (*lines)[*nLines].len = (uint32_t)(len - lineStart);
     (*lines)[*nLines].bare = 1;
@@ -600,36 +583,46 @@ static bool scanRawSpan(const uint8_t *s, size_t len, RawLine **lines, size_t *n
   return true;
 }
 
-static void pushRun(Run **runs, size_t *nRuns, size_t *cap, int32_t kind, int32_t count) {
-  if (count <= 0) return;
+static bool pushRun(Run **runs, size_t *nRuns, size_t *cap, int32_t kind, int32_t count) {
+  if (count <= 0) return true;
   if (*nRuns > 0 && (*runs)[*nRuns - 1].kind == kind) {
     (*runs)[*nRuns - 1].count += count;
-    return;
+    return true;
   }
-  *runs = (Run *)growBuf(*runs, cap, *nRuns + 1, sizeof(Run));
+  Run *nr = (Run *)growBuf(*runs, cap, *nRuns + 1, sizeof(Run));
+  if (!nr) return false;
+  *runs = nr;
   (*runs)[*nRuns].kind = kind;
   (*runs)[*nRuns].count = count;
   (*nRuns)++;
+  return true;
 }
 
 // ---- interning (middle lines only) ----
+// The hash table uses a generation counter so clearing it is O(1): a slot
+// belongs to the current generation only when tabGen[slot] == tabGenCur.
+// B-Follows-A lockstep: when scanning new lines, a sequential cursor into
+// old's ids lets identical runs be assigned without probing the table.
 
-// Intern one UTF-16 line into the table; returns its dense id.
+// Intern one UTF-16 line into the table; returns its dense id, or -1.
 static int32_t internOneU16(Arena *ar, const uint16_t *text, const Line *lines, int32_t idx,
                             uint8_t textId, uint32_t mask) {
   const Line *ln = &lines[idx];
   uint64_t h = hashU16(text + ln->start, ln->len, ln->bare != 0) & mask;
   while (true) {
-    int32_t e = ar->tab[h];
-    if (e < 0) {
+    if (ar->tabGen[h] != ar->tabGenCur) {
+      ar->tabGen[h] = ar->tabGenCur;
       ar->tab[h] = ar->distinct;
-      ar->idInfo = (IdInfo *)growBuf(ar->idInfo, &ar->idInfoCap, (size_t)ar->distinct + 1, sizeof(IdInfo));
+      IdInfo *ni = (IdInfo *)growBuf(ar->idInfo, &ar->idInfoCap, (size_t)ar->distinct + 1, sizeof(IdInfo));
+      if (!ni) return -1;
+      ar->idInfo = ni;
       ar->idInfo[ar->distinct].idx = idx;
       ar->idInfo[ar->distinct].text = textId;
       ar->idInfo[ar->distinct].bare = ln->bare;
       ar->idInfo[ar->distinct].pad = 0;
       return ar->distinct++;
     }
+    int32_t e = ar->tab[h];
     const IdInfo *info = &ar->idInfo[e];
     const uint16_t *fpText = info->text == 0 ? ar->oldText : ar->newText;
     const Line *fpLines = info->text == 0 ? ar->oldLines : ar->newLines;
@@ -643,50 +636,104 @@ static int32_t internOneU16(Arena *ar, const uint16_t *text, const Line *lines, 
 }
 
 // Intern lines [oLo,oHi) of old and [nLo,nHi) of new (UTF-16) into dense ids.
-// Only the middle is interned; the byte-level prefix/suffix lines are known
-// identical and never enter the table.
-static void internMiddleU16(Arena *ar, int32_t oLo, int32_t oHi, int32_t nLo, int32_t nHi) {
+// Only the middle is interned. Returns false on allocation failure.
+static bool internMiddleU16(Arena *ar, int32_t oLo, int32_t oHi, int32_t nLo, int32_t nHi) {
   int32_t oN = oHi - oLo;
   int32_t nN = nHi - nLo;
-  ar->oldIds = (int32_t *)growBuf(ar->oldIds, &ar->oldIdsCap, (size_t)(oN > 0 ? oN : 1), sizeof(int32_t));
-  ar->newIds = (int32_t *)growBuf(ar->newIds, &ar->newIdsCap, (size_t)(nN > 0 ? nN : 1), sizeof(int32_t));
+  int32_t *oIds = (int32_t *)growBuf(ar->oldIds, &ar->oldIdsCap, (size_t)(oN > 0 ? oN : 1), sizeof(int32_t));
+  if (!oIds) return false;
+  ar->oldIds = oIds;
+  int32_t *nIds = (int32_t *)growBuf(ar->newIds, &ar->newIdsCap, (size_t)(nN > 0 ? nN : 1), sizeof(int32_t));
+  if (!nIds) return false;
+  ar->newIds = nIds;
   ar->oldIdsLen = (size_t)oN;
   ar->newIdsLen = (size_t)nN;
   size_t total = (size_t)oN + (size_t)nN;
-  uint32_t cap = nextPow2((uint32_t)(total * 2 > 1024 ? total * 2 : 1024));
+  uint32_t cap = 1024;
+  while (cap < (uint32_t)(total * 2)) cap <<= 1;
   uint32_t mask = cap - 1;
-  ar->tab = (int32_t *)growBuf(ar->tab, &ar->tabCap, cap, sizeof(int32_t));
-  for (uint32_t i = 0; i < cap; i++) ar->tab[i] = -1;
+  int32_t *tab = (int32_t *)growBuf(ar->tab, &ar->tabCap, cap, sizeof(int32_t));
+  if (!tab) return false;
+  ar->tab = tab;
+  uint32_t *gen = (uint32_t *)growBuf(ar->tabGen, &ar->tabGenCap, cap, sizeof(uint32_t));
+  if (!gen) return false;
+  ar->tabGen = gen;
+  ar->tabGenCur++;
+  if (ar->tabGenCur == 0) {
+    memset(ar->tabGen, 0, cap * sizeof(uint32_t));
+    ar->tabGenCur = 1;
+  }
   ar->idInfoLen = 0;
   ar->distinct = 0;
   for (int32_t i = 0; i < oN; i++) {
-    ar->oldIds[i] = internOneU16(ar, ar->oldText, ar->oldLines, oLo + i, 0, mask);
+    int32_t id = internOneU16(ar, ar->oldText, ar->oldLines, oLo + i, 0, mask);
+    if (id < 0) return false;
+    ar->oldIds[i] = id;
   }
-  for (int32_t i = 0; i < nN; i++) {
-    ar->newIds[i] = internOneU16(ar, ar->newText, ar->newLines, nLo + i, 1, mask);
+  // B-Follows-A lockstep: walk new lines with a cursor into old's ids.
+  // When the hashes and lengths line up, assign directly; peek one or two
+  // ahead to ride over small insertions/deletions; otherwise probe the table.
+  int32_t c = 0;
+  for (int32_t j = 0; j < nN; j++) {
+    const Line *ln = &ar->newLines[nLo + j];
+    bool assigned = false;
+    if (c < oN) {
+      const Line *ol = &ar->oldLines[oLo + c];
+      if (ol->len == ln->len && ol->bare == ln->bare &&
+          memcmp(ar->oldText + ol->start, ar->newText + ln->start, (size_t)ln->len * sizeof(uint16_t)) == 0) {
+        ar->newIds[j] = ar->oldIds[c];
+        c++;
+        assigned = true;
+      } else if (c + 1 < oN) {
+        const Line *ol2 = &ar->oldLines[oLo + c + 1];
+        if (ol2->len == ln->len && ol2->bare == ln->bare &&
+            memcmp(ar->oldText + ol2->start, ar->newText + ln->start, (size_t)ln->len * sizeof(uint16_t)) == 0) {
+          ar->newIds[j] = ar->oldIds[c + 1];
+          c += 2;
+          assigned = true;
+        } else if (c + 2 < oN) {
+          const Line *ol3 = &ar->oldLines[oLo + c + 2];
+          if (ol3->len == ln->len && ol3->bare == ln->bare &&
+              memcmp(ar->oldText + ol3->start, ar->newText + ln->start, (size_t)ln->len * sizeof(uint16_t)) == 0) {
+            ar->newIds[j] = ar->oldIds[c + 2];
+            c += 3;
+            assigned = true;
+          }
+        }
+      }
+    }
+    if (!assigned) {
+      int32_t id = internOneU16(ar, ar->newText, ar->newLines, nLo + j, 1, mask);
+      if (id < 0) return false;
+      ar->newIds[j] = id;
+      // The cursor only moves forward on an exact lockstep hit; a table
+      // hit leaves it where it is (the next new line may still lockstep).
+      if (c < oN && ar->oldIds[c] == id) c++;
+    }
   }
+  return true;
 }
 
-// Intern one raw line into the table; returns its dense id. The raw bytes
-// are the canonical JSON-escaped form, so raw equality is decoded equality.
+// Intern one raw line into the table; returns its dense id, or -1.
 static int32_t internOneRaw(Arena *ar, const uint8_t *span, const RawLine *lines, int32_t idx,
                             uint8_t textId, uint32_t mask) {
   const RawLine *ln = &lines[idx];
   uint64_t h = hashBytes(span + ln->start, ln->len, ln->bare != 0) & mask;
   while (true) {
-    int32_t e = ar->tab[h];
-    if (e < 0) {
+    if (ar->tabGen[h] != ar->tabGenCur) {
+      ar->tabGen[h] = ar->tabGenCur;
       ar->tab[h] = ar->distinct;
-      ar->idInfo = (IdInfo *)growBuf(ar->idInfo, &ar->idInfoCap, (size_t)ar->distinct + 1, sizeof(IdInfo));
+      IdInfo *ni = (IdInfo *)growBuf(ar->idInfo, &ar->idInfoCap, (size_t)ar->distinct + 1, sizeof(IdInfo));
+      if (!ni) return -1;
+      ar->idInfo = ni;
       ar->idInfo[ar->distinct].idx = idx;
       ar->idInfo[ar->distinct].text = textId;
       ar->idInfo[ar->distinct].bare = ln->bare;
       ar->idInfo[ar->distinct].pad = 0;
       return ar->distinct++;
     }
+    int32_t e = ar->tab[h];
     const IdInfo *info = &ar->idInfo[e];
-    // The first-occurrence line's span: old span is ar->rawOld, new is ar->rawNew.
-    // (Set by the caller before interning; see internMiddleRaw.)
     const uint8_t *fpSpan = info->text == 0 ? ar->rawOld : ar->rawNew;
     const RawLine *fpLines = info->text == 0 ? ar->oldRLines : ar->newRLines;
     const RawLine *fp = &fpLines[info->idx];
@@ -699,30 +746,82 @@ static int32_t internOneRaw(Arena *ar, const uint8_t *span, const RawLine *lines
 }
 
 // Intern lines [oLo,oHi) of old and [nLo,nHi) of new (raw JSON spans) into
-// dense ids. rawOld/rawNew must point at the spans (kept alive by the mmap).
-static void internMiddleRaw(Arena *ar, const uint8_t *rawOld, const uint8_t *rawNew,
+// dense ids. rawOld/rawNew must point at the spans. Returns false on
+// allocation failure.
+static bool internMiddleRaw(Arena *ar, const uint8_t *rawOld, const uint8_t *rawNew,
                             int32_t oLo, int32_t oHi, int32_t nLo, int32_t nHi) {
   ar->rawOld = rawOld;
   ar->rawNew = rawNew;
   int32_t oN = oHi - oLo;
   int32_t nN = nHi - nLo;
-  ar->oldIds = (int32_t *)growBuf(ar->oldIds, &ar->oldIdsCap, (size_t)(oN > 0 ? oN : 1), sizeof(int32_t));
-  ar->newIds = (int32_t *)growBuf(ar->newIds, &ar->newIdsCap, (size_t)(nN > 0 ? nN : 1), sizeof(int32_t));
+  int32_t *oIds = (int32_t *)growBuf(ar->oldIds, &ar->oldIdsCap, (size_t)(oN > 0 ? oN : 1), sizeof(int32_t));
+  if (!oIds) return false;
+  ar->oldIds = oIds;
+  int32_t *nIds = (int32_t *)growBuf(ar->newIds, &ar->newIdsCap, (size_t)(nN > 0 ? nN : 1), sizeof(int32_t));
+  if (!nIds) return false;
+  ar->newIds = nIds;
   ar->oldIdsLen = (size_t)oN;
   ar->newIdsLen = (size_t)nN;
   size_t total = (size_t)oN + (size_t)nN;
-  uint32_t cap = nextPow2((uint32_t)(total * 2 > 1024 ? total * 2 : 1024));
+  uint32_t cap = 1024;
+  while (cap < (uint32_t)(total * 2)) cap <<= 1;
   uint32_t mask = cap - 1;
-  ar->tab = (int32_t *)growBuf(ar->tab, &ar->tabCap, cap, sizeof(int32_t));
-  for (uint32_t i = 0; i < cap; i++) ar->tab[i] = -1;
+  int32_t *tab = (int32_t *)growBuf(ar->tab, &ar->tabCap, cap, sizeof(int32_t));
+  if (!tab) return false;
+  ar->tab = tab;
+  uint32_t *gen = (uint32_t *)growBuf(ar->tabGen, &ar->tabGenCap, cap, sizeof(uint32_t));
+  if (!gen) return false;
+  ar->tabGen = gen;
+  ar->tabGenCur++;
+  if (ar->tabGenCur == 0) {
+    memset(ar->tabGen, 0, cap * sizeof(uint32_t));
+    ar->tabGenCur = 1;
+  }
   ar->idInfoLen = 0;
   ar->distinct = 0;
   for (int32_t i = 0; i < oN; i++) {
-    ar->oldIds[i] = internOneRaw(ar, rawOld, ar->oldRLines, oLo + i, 0, mask);
+    int32_t id = internOneRaw(ar, rawOld, ar->oldRLines, oLo + i, 0, mask);
+    if (id < 0) return false;
+    ar->oldIds[i] = id;
   }
-  for (int32_t i = 0; i < nN; i++) {
-    ar->newIds[i] = internOneRaw(ar, rawNew, ar->newRLines, nLo + i, 1, mask);
+  // B-Follows-A lockstep on raw spans.
+  int32_t c = 0;
+  for (int32_t j = 0; j < nN; j++) {
+    const RawLine *ln = &ar->newRLines[nLo + j];
+    bool assigned = false;
+    if (c < oN) {
+      const RawLine *ol = &ar->oldRLines[oLo + c];
+      if (ol->len == ln->len && ol->bare == ln->bare &&
+          memcmp(rawOld + ol->start, rawNew + ln->start, ln->len) == 0) {
+        ar->newIds[j] = ar->oldIds[c];
+        c++;
+        assigned = true;
+      } else if (c + 1 < oN) {
+        const RawLine *ol2 = &ar->oldRLines[oLo + c + 1];
+        if (ol2->len == ln->len && ol2->bare == ln->bare &&
+            memcmp(rawOld + ol2->start, rawNew + ln->start, ln->len) == 0) {
+          ar->newIds[j] = ar->oldIds[c + 1];
+          c += 2;
+          assigned = true;
+        } else if (c + 2 < oN) {
+          const RawLine *ol3 = &ar->oldRLines[oLo + c + 2];
+          if (ol3->len == ln->len && ol3->bare == ln->bare &&
+              memcmp(rawOld + ol3->start, rawNew + ln->start, ln->len) == 0) {
+            ar->newIds[j] = ar->oldIds[c + 2];
+            c += 3;
+            assigned = true;
+          }
+        }
+      }
+    }
+    if (!assigned) {
+      int32_t id = internOneRaw(ar, rawNew, ar->newRLines, nLo + j, 1, mask);
+      if (id < 0) return false;
+      ar->newIds[j] = id;
+      if (c < oN && ar->oldIds[c] == id) c++;
+    }
   }
+  return true;
 }
 
 // ---- anchors ----
@@ -735,18 +834,25 @@ typedef struct {
 // Anchors of oldIds[a0..a1) against newIds[b0..b1): the lexicographically
 // smallest maximum-length increasing subsequence of lines unique in both,
 // kept only where they form a run of >= 2 consecutive anchors in both.
-static AnchorResult solidAnchors(Arena *ar, const int32_t *oldIds, const int32_t *newIds,
-                                 int32_t a0, int32_t a1, int32_t b0, int32_t b1, int32_t distinct) {
-  AnchorResult out;
-  out.count = 0;
-  out.lisLen = 0;
+// Returns false on allocation failure.
+static bool solidAnchors(Arena *ar, const int32_t *oldIds, const int32_t *newIds,
+                         int32_t a0, int32_t a1, int32_t b0, int32_t b1, int32_t distinct,
+                         AnchorResult *out) {
+  out->count = 0;
+  out->lisLen = 0;
   int32_t n = a1 - a0;
   int32_t m = b1 - b0;
-  if (n == 0 || m == 0 || distinct == 0) return out;
+  if (n == 0 || m == 0 || distinct == 0) return true;
 
-  ar->cntA = (int32_t *)growBuf(ar->cntA, &ar->cntACap, (size_t)distinct, sizeof(int32_t));
-  ar->cntB = (int32_t *)growBuf(ar->cntB, &ar->cntBCap, (size_t)distinct, sizeof(int32_t));
-  ar->posB = (int32_t *)growBuf(ar->posB, &ar->posBCap, (size_t)distinct, sizeof(int32_t));
+  int32_t *cntA = (int32_t *)growBuf(ar->cntA, &ar->cntACap, (size_t)distinct, sizeof(int32_t));
+  if (!cntA) return false;
+  ar->cntA = cntA;
+  int32_t *cntB = (int32_t *)growBuf(ar->cntB, &ar->cntBCap, (size_t)distinct, sizeof(int32_t));
+  if (!cntB) return false;
+  ar->cntB = cntB;
+  int32_t *posB = (int32_t *)growBuf(ar->posB, &ar->posBCap, (size_t)distinct, sizeof(int32_t));
+  if (!posB) return false;
+  ar->posB = posB;
   for (int32_t i = 0; i < distinct; i++) {
     ar->cntA[i] = 0;
     ar->cntB[i] = 0;
@@ -759,8 +865,12 @@ static AnchorResult solidAnchors(Arena *ar, const int32_t *oldIds, const int32_t
     if (ar->cntB[id] == 1) ar->posB[id] = j;
   }
   int32_t maxPairs = n < m ? n : m;
-  ar->px = (int32_t *)growBuf(ar->px, &ar->pxCap, (size_t)(maxPairs > 0 ? maxPairs : 1), sizeof(int32_t));
-  ar->py = (int32_t *)growBuf(ar->py, &ar->pyCap, (size_t)(maxPairs > 0 ? maxPairs : 1), sizeof(int32_t));
+  int32_t *px = (int32_t *)growBuf(ar->px, &ar->pxCap, (size_t)(maxPairs > 0 ? maxPairs : 1), sizeof(int32_t));
+  if (!px) return false;
+  ar->px = px;
+  int32_t *py = (int32_t *)growBuf(ar->py, &ar->pyCap, (size_t)(maxPairs > 0 ? maxPairs : 1), sizeof(int32_t));
+  if (!py) return false;
+  ar->py = py;
   int32_t np = 0;
   for (int32_t x = 0; x < n; x++) {
     int32_t id = oldIds[a0 + x];
@@ -770,10 +880,14 @@ static AnchorResult solidAnchors(Arena *ar, const int32_t *oldIds, const int32_t
       np++;
     }
   }
-  if (np == 0) return out;
+  if (np == 0) return true;
 
-  ar->bit = (int32_t *)growBuf(ar->bit, &ar->bitCap, (size_t)(m + 2), sizeof(int32_t));
-  ar->lenFrom = (int32_t *)growBuf(ar->lenFrom, &ar->lenFromCap, (size_t)(np > 0 ? np : 1), sizeof(int32_t));
+  int32_t *bit = (int32_t *)growBuf(ar->bit, &ar->bitCap, (size_t)(m + 2), sizeof(int32_t));
+  if (!bit) return false;
+  ar->bit = bit;
+  int32_t *lenFrom = (int32_t *)growBuf(ar->lenFrom, &ar->lenFromCap, (size_t)(np > 0 ? np : 1), sizeof(int32_t));
+  if (!lenFrom) return false;
+  ar->lenFrom = lenFrom;
   for (int32_t i = 0; i < m + 2; i++) ar->bit[i] = 0;
   int32_t maxLen = 0;
   for (int32_t i = np - 1; i >= 0; i--) {
@@ -794,8 +908,12 @@ static AnchorResult solidAnchors(Arena *ar, const int32_t *oldIds, const int32_t
     }
   }
 
-  ar->lx = (int32_t *)growBuf(ar->lx, &ar->lxCap, (size_t)(maxLen > 0 ? maxLen : 1), sizeof(int32_t));
-  ar->ly = (int32_t *)growBuf(ar->ly, &ar->lyCap, (size_t)(maxLen > 0 ? maxLen : 1), sizeof(int32_t));
+  int32_t *lx = (int32_t *)growBuf(ar->lx, &ar->lxCap, (size_t)(maxLen > 0 ? maxLen : 1), sizeof(int32_t));
+  if (!lx) return false;
+  ar->lx = lx;
+  int32_t *ly = (int32_t *)growBuf(ar->ly, &ar->lyCap, (size_t)(maxLen > 0 ? maxLen : 1), sizeof(int32_t));
+  if (!ly) return false;
+  ar->ly = ly;
   int32_t prevY = -1;
   int32_t remaining = maxLen;
   int32_t nl = 0;
@@ -809,9 +927,13 @@ static AnchorResult solidAnchors(Arena *ar, const int32_t *oldIds, const int32_t
     }
   }
 
-  ar->ax = (int32_t *)growBuf(ar->ax, &ar->axCap, (size_t)(nl > 0 ? nl : 1), sizeof(int32_t));
-  ar->ay = (int32_t *)growBuf(ar->ay, &ar->ayCap, (size_t)(nl > 0 ? nl : 1), sizeof(int32_t));
-  out.lisLen = maxLen;
+  int32_t *ax = (int32_t *)growBuf(ar->ax, &ar->axCap, (size_t)(nl > 0 ? nl : 1), sizeof(int32_t));
+  if (!ax) return false;
+  ar->ax = ax;
+  int32_t *ay = (int32_t *)growBuf(ar->ay, &ar->ayCap, (size_t)(nl > 0 ? nl : 1), sizeof(int32_t));
+  if (!ay) return false;
+  ar->ay = ay;
+  out->lisLen = maxLen;
   int32_t kept = 0;
   for (int32_t i = 0; i < nl; i++) {
     bool solid = (i > 0 && ar->lx[i - 1] == ar->lx[i] - 1 && ar->ly[i - 1] == ar->ly[i] - 1) ||
@@ -822,17 +944,20 @@ static AnchorResult solidAnchors(Arena *ar, const int32_t *oldIds, const int32_t
       kept++;
     }
   }
-  out.count = kept;
-  return out;
+  out->count = kept;
+  return true;
 }
 
 // ---- Myers kernel (exact, dominance-pruned) ----
 
-static void ensureTrace(Arena *ar, size_t need) {
-  if (need <= ar->traceCap) return;
+static bool ensureTrace(Arena *ar, size_t need) {
+  if (need <= ar->traceCap) return true;
   size_t cap = ar->traceCap ? ar->traceCap : 65536;
   while (cap < need) cap <<= 1;
-  ar->trace = (int32_t *)growBuf(ar->trace, &ar->traceCap, cap, sizeof(int32_t));
+  int32_t *nt = (int32_t *)growBuf(ar->trace, &ar->traceCap, cap, sizeof(int32_t));
+  if (!nt) return false;
+  ar->trace = nt;
+  return true;
 }
 
 // Append the runs of oldIds[a0..a1) into newIds[b0..b1) onto ar->runs.
@@ -844,14 +969,8 @@ static bool appendSegmentRuns(Arena *ar, const int32_t *oldIds, const int32_t *n
                               int32_t a0, int32_t a1, int32_t b0, int32_t b1, int32_t dUpper) {
   int32_t N = a1 - a0;
   int32_t M = b1 - b0;
-  if (N == 0) {
-    pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 2, M);
-    return true;
-  }
-  if (M == 0) {
-    pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 1, N);
-    return true;
-  }
+  if (N == 0) return pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 2, M);
+  if (M == 0) return pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 1, N);
   if (N == M) {
     bool equal = true;
     for (int32_t i = 0; i < N; i++) {
@@ -860,22 +979,18 @@ static bool appendSegmentRuns(Arena *ar, const int32_t *oldIds, const int32_t *n
         break;
       }
     }
-    if (equal) {
-      pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, N);
-      return true;
-    }
+    if (equal) return pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, N);
   }
 
   bool prune = dUpper >= 0 && (N + M) > 800;
 
   int32_t D = -1;
-  // v0 = snake(0,0)
   int32_t v0x = 0, v0y = 0;
   while (v0x < N && v0y < M && oldIds[a0 + v0x] == newIds[b0 + v0y]) {
     v0x++;
     v0y++;
   }
-  ensureTrace(ar, 1);
+  if (!ensureTrace(ar, 1)) return false;
   bool dead0 = false;
   if (prune) {
     int32_t need = (N - v0x) - (M - v0y);
@@ -887,7 +1002,7 @@ static bool appendSegmentRuns(Arena *ar, const int32_t *oldIds, const int32_t *n
   for (int32_t d = 1; D < 0 && d <= N + M; d++) {
     size_t prevOff = (size_t)(d - 1) * (size_t)(d - 1);
     size_t curOff = (size_t)d * (size_t)d;
-    ensureTrace(ar, curOff + 2 * (size_t)d + 1);
+    if (!ensureTrace(ar, curOff + 2 * (size_t)d + 1)) return false;
     bool done = false;
     for (int32_t k = -d, ki = 0; k <= d; k += 2, ki++) {
       int32_t delV = (k - 1 >= -(d - 1) && k - 1 <= d - 1)
@@ -929,12 +1044,9 @@ static bool appendSegmentRuns(Arena *ar, const int32_t *oldIds, const int32_t *n
     if (done) break;
   }
   if (D < 0) return false;
-  if (D == 0) {
-    pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, N);
-    return true;
-  }
+  if (D == 0) return pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, N);
 
-  // Backtrack. (Ops are collected in reverse into a local scratch array.)
+  // Backtrack. (Ops are collected in reverse into a bump-allocated array.)
   Run *ops = NULL;
   size_t opsLen = 0, opsCap = 0;
   int32_t x = N;
@@ -964,20 +1076,26 @@ static bool appendSegmentRuns(Arena *ar, const int32_t *oldIds, const int32_t *n
       break;
     }
     if (keep > 0) {
-      ops = (Run *)growBuf(ops, &opsCap, opsLen + 1, sizeof(Run));
+      Run *no = (Run *)growBuf(ops, &opsCap, opsLen + 1, sizeof(Run));
+      if (!no) return false;
+      ops = no;
       ops[opsLen].kind = 0;
       ops[opsLen].count = keep;
       opsLen++;
     }
     if (isDel) {
-      ops = (Run *)growBuf(ops, &opsCap, opsLen + 1, sizeof(Run));
+      Run *no = (Run *)growBuf(ops, &opsCap, opsLen + 1, sizeof(Run));
+      if (!no) return false;
+      ops = no;
       ops[opsLen].kind = 1;
       ops[opsLen].count = 1;
       opsLen++;
       x = x0 - 1;
       y = x0 - k;
     } else {
-      ops = (Run *)growBuf(ops, &opsCap, opsLen + 1, sizeof(Run));
+      Run *no = (Run *)growBuf(ops, &opsCap, opsLen + 1, sizeof(Run));
+      if (!no) return false;
+      ops = no;
       ops[opsLen].kind = 2;
       ops[opsLen].count = 1;
       opsLen++;
@@ -985,20 +1103,18 @@ static bool appendSegmentRuns(Arena *ar, const int32_t *oldIds, const int32_t *n
       y = x0 - k - 1;
     }
   }
-  if (!ok || x != y) {
-    free(ops);
-    return false;
-  }
+  if (!ok || x != y) return false;
   if (x > 0) {
-    ops = (Run *)growBuf(ops, &opsCap, opsLen + 1, sizeof(Run));
+    Run *no = (Run *)growBuf(ops, &opsCap, opsLen + 1, sizeof(Run));
+    if (!no) return false;
+    ops = no;
     ops[opsLen].kind = 0;
     ops[opsLen].count = x;
     opsLen++;
   }
   for (size_t i = opsLen; i-- > 0;) {
-    pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, ops[i].kind, ops[i].count);
+    if (!pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, ops[i].kind, ops[i].count)) return false;
   }
-  free(ops);
   return true;
 }
 
@@ -1008,7 +1124,8 @@ static bool appendSegmentRuns(Arena *ar, const int32_t *oldIds, const int32_t *n
 
 // Compute the change list and hunk grouping from runs. Fills ar->changes
 // and ar->hunkStart (hunk i spans changes [hunkStart[i], hunkStart[i+1])).
-// Returns the hunk count; *deleted/*inserted get the totals.
+// Returns the hunk count; *deleted/*inserted get the totals. Returns -1
+// on allocation failure.
 static int32_t computeHunks(Arena *ar, const Run *runs, size_t nRuns, int32_t *deleted, int32_t *inserted) {
   ar->changesLen = 0;
   ar->hunkLen = 0;
@@ -1028,7 +1145,9 @@ static int32_t computeHunks(Arena *ar, const Run *runs, size_t nRuns, int32_t *d
       if (last->o + last->dels == o && last->p + last->ins == p) c = last;
     }
     if (!c) {
-      ar->changes = (Change *)growBuf(ar->changes, &ar->changesCap, ar->changesLen + 1, sizeof(Change));
+      Change *nc = (Change *)growBuf(ar->changes, &ar->changesCap, ar->changesLen + 1, sizeof(Change));
+      if (!nc) return -1;
+      ar->changes = nc;
       c = &ar->changes[ar->changesLen];
       c->o = o;
       c->p = p;
@@ -1050,83 +1169,121 @@ static int32_t computeHunks(Arena *ar, const Run *runs, size_t nRuns, int32_t *d
     const Change *c = &ar->changes[ci];
     bool merged = false;
     if (ar->hunkLen > 0) {
-      int32_t hs = ar->hunkStart[ar->hunkLen - 1];
-      // Last change of the current hunk is changes[ci-1] (since ci is the
-      // next change after the hunk's last). The hunk's last change is at
-      // index ci-1 when the hunk is open.
       const Change *prev = &ar->changes[ci - 1];
-      (void)hs;
       if (c->o - (prev->o + prev->dels) <= 2 * CONTEXT) merged = true;
     }
     if (!merged) {
-      ar->hunkStart = (int32_t *)growBuf(ar->hunkStart, &ar->hunkCap, ar->hunkLen + 2, sizeof(int32_t));
+      int32_t *nh = (int32_t *)growBuf(ar->hunkStart, &ar->hunkCap, ar->hunkLen + 2, sizeof(int32_t));
+      if (!nh) return -1;
+      ar->hunkStart = nh;
       ar->hunkStart[ar->hunkLen] = (int32_t)ci;
       ar->hunkLen++;
     }
   }
-  ar->hunkStart = (int32_t *)growBuf(ar->hunkStart, &ar->hunkCap, ar->hunkLen + 1, sizeof(int32_t));
+  int32_t *nh = (int32_t *)growBuf(ar->hunkStart, &ar->hunkCap, ar->hunkLen + 1, sizeof(int32_t));
+  if (!nh) return -1;
+  ar->hunkStart = nh;
   ar->hunkStart[ar->hunkLen] = (int32_t)ar->changesLen;
   return (int32_t)ar->hunkLen;
 }
 
-// --- UTF-16 patch emission (fallback path) ---
+// ---- output (into g_output, bounded; false when full) ----
 
-static void patchPut(Arena *ar, uint16_t c) {
-  ar->patch = (uint16_t *)growBuf(ar->patch, &ar->patchCap, ar->patchLen + 1, sizeof(uint16_t));
-  ar->patch[ar->patchLen++] = c;
+static bool outBytes(const uint8_t *b, size_t n) {
+  if (g_out_len + n > OUTPUT_CAP) return false;
+  memcpy(g_output + g_out_len, b, n);
+  g_out_len += n;
+  return true;
 }
 
-static void patchAscii(Arena *ar, const char *s) {
-  while (*s) patchPut(ar, (uint16_t)(uint8_t)*s++);
-}
+static bool outByte(uint8_t c) { return outBytes(&c, 1); }
 
-static void patchInt(Arena *ar, int32_t v) {
+static bool outAscii(const char *s) { return outBytes((const uint8_t *)s, strlen(s)); }
+
+static bool outInt(int32_t v) {
   char buf[16];
   int len = 0;
-  if (v == 0) {
-    patchPut(ar, (uint16_t)'0');
-    return;
-  }
+  if (v == 0) return outByte((uint8_t)'0');
   while (v > 0) {
     buf[len++] = (char)('0' + (v % 10));
     v /= 10;
   }
-  while (len > 0) patchPut(ar, (uint16_t)buf[--len]);
+  while (len > 0) {
+    if (!outByte((uint8_t)buf[--len])) return false;
+  }
+  return true;
 }
 
-static void emitRunU16(Arena *ar, uint16_t op, const uint16_t *text, const Line *lines,
+// --- UTF-16 patch emission (fallback path) ---
+
+static bool patchPut(uint16_t c) {
+  uint16_t *np = (uint16_t *)growBuf(g_arena.patch, &g_arena.patchCap, g_arena.patchLen + 1, sizeof(uint16_t));
+  if (!np) return false;
+  g_arena.patch = np;
+  g_arena.patch[g_arena.patchLen++] = c;
+  return true;
+}
+
+static bool patchAscii(const char *s) {
+  while (*s) {
+    if (!patchPut((uint16_t)(uint8_t)*s++)) return false;
+  }
+  return true;
+}
+
+static bool patchInt(int32_t v) {
+  char buf[16];
+  int len = 0;
+  if (v == 0) return patchPut((uint16_t)'0');
+  while (v > 0) {
+    buf[len++] = (char)('0' + (v % 10));
+    v /= 10;
+  }
+  while (len > 0) {
+    if (!patchPut((uint16_t)buf[--len])) return false;
+  }
+  return true;
+}
+
+static bool emitRunU16(Arena *ar, uint16_t op, const uint16_t *text, const Line *lines,
                        int32_t a, int32_t b, bool textBare, int32_t totalLines) {
-  if (b <= a) return;
-  patchPut(ar, op);
+  if (b <= a) return true;
+  if (!patchPut(op)) return false;
   const Line *first = &lines[a];
-  for (uint32_t i = 0; i < first->len; i++) patchPut(ar, text[first->start + i]);
+  for (uint32_t i = 0; i < first->len; i++) {
+    if (!patchPut(text[first->start + i])) return false;
+  }
   for (int32_t i = a + 1; i < b; i++) {
-    patchPut(ar, (uint16_t)'\n');
-    patchPut(ar, op);
+    if (!patchPut((uint16_t)'\n')) return false;
+    if (!patchPut(op)) return false;
     const Line *ln = &lines[i];
-    for (uint32_t k = 0; k < ln->len; k++) patchPut(ar, text[ln->start + k]);
+    for (uint32_t k = 0; k < ln->len; k++) {
+      if (!patchPut(text[ln->start + k])) return false;
+    }
   }
-  patchPut(ar, (uint16_t)'\n');
+  if (!patchPut((uint16_t)'\n')) return false;
   if (textBare && b == totalLines) {
-    patchPut(ar, (uint16_t)'%');
-    patchPut(ar, (uint16_t)'\n');
+    if (!patchPut((uint16_t)'%')) return false;
+    if (!patchPut((uint16_t)'\n')) return false;
   }
+  return true;
 }
 
-static void buildPatchU16(Arena *ar, int32_t n, int32_t m, const Run *runs, size_t nRuns) {
+static bool buildPatchU16(Arena *ar, int32_t n, int32_t m, const Run *runs, size_t nRuns) {
   int32_t deleted = 0, inserted = 0;
   int32_t nHunks = computeHunks(ar, runs, nRuns, &deleted, &inserted);
-  patchAscii(ar, "makefun-diff/1 old=");
-  patchInt(ar, n);
-  patchAscii(ar, " new=");
-  patchInt(ar, m);
-  patchAscii(ar, " hunks=");
-  patchInt(ar, nHunks);
-  patchAscii(ar, " deleted=");
-  patchInt(ar, deleted);
-  patchAscii(ar, " inserted=");
-  patchInt(ar, inserted);
-  patchPut(ar, (uint16_t)'\n');
+  if (nHunks < 0) return false;
+  if (!patchAscii("makefun-diff/1 old=")) return false;
+  if (!patchInt(n)) return false;
+  if (!patchAscii(" new=")) return false;
+  if (!patchInt(m)) return false;
+  if (!patchAscii(" hunks=")) return false;
+  if (!patchInt(nHunks)) return false;
+  if (!patchAscii(" deleted=")) return false;
+  if (!patchInt(deleted)) return false;
+  if (!patchAscii(" inserted=")) return false;
+  if (!patchInt(inserted)) return false;
+  if (!patchPut((uint16_t)'\n')) return false;
 
   for (int32_t hi = 0; hi < nHunks; hi++) {
     int32_t cs = ar->hunkStart[hi];
@@ -1138,95 +1295,74 @@ static void buildPatchU16(Arena *ar, int32_t n, int32_t m, const Run *runs, size
     int32_t after = n - (last->o + last->dels) < CONTEXT ? n - (last->o + last->dels) : CONTEXT;
     int32_t oldEnd = last->o + last->dels + after;
     int32_t newEnd = last->p + last->ins + after;
-    patchAscii(ar, "@ ");
-    patchInt(ar, oldStart + 1);
-    patchPut(ar, (uint16_t)' ');
-    patchInt(ar, oldEnd - oldStart);
-    patchPut(ar, (uint16_t)' ');
-    patchInt(ar, newStart + 1);
-    patchPut(ar, (uint16_t)' ');
-    patchInt(ar, newEnd - newStart);
-    patchPut(ar, (uint16_t)'\n');
+    if (!patchAscii("@ ")) return false;
+    if (!patchInt(oldStart + 1)) return false;
+    if (!patchPut((uint16_t)' ')) return false;
+    if (!patchInt(oldEnd - oldStart)) return false;
+    if (!patchPut((uint16_t)' ')) return false;
+    if (!patchInt(newStart + 1)) return false;
+    if (!patchPut((uint16_t)' ')) return false;
+    if (!patchInt(newEnd - newStart)) return false;
+    if (!patchPut((uint16_t)'\n')) return false;
     int32_t at = oldStart;
     bool oldBare = n > 0 && ar->oldLines[n - 1].bare != 0;
     bool newBare = m > 0 && ar->newLines[m - 1].bare != 0;
     for (int32_t ci = cs; ci < ce; ci++) {
       const Change *c = &ar->changes[ci];
-      emitRunU16(ar, (uint16_t)'=', ar->oldText, ar->oldLines, at, c->o, oldBare, n);
-      emitRunU16(ar, (uint16_t)'-', ar->oldText, ar->oldLines, c->o, c->o + c->dels, oldBare, n);
-      emitRunU16(ar, (uint16_t)'+', ar->newText, ar->newLines, c->p, c->p + c->ins, newBare, m);
+      if (!emitRunU16(ar, (uint16_t)'=', ar->oldText, ar->oldLines, at, c->o, oldBare, n)) return false;
+      if (!emitRunU16(ar, (uint16_t)'-', ar->oldText, ar->oldLines, c->o, c->o + c->dels, oldBare, n)) return false;
+      if (!emitRunU16(ar, (uint16_t)'+', ar->newText, ar->newLines, c->p, c->p + c->ins, newBare, m)) return false;
       at = c->o + c->dels;
     }
-    emitRunU16(ar, (uint16_t)'=', ar->oldText, ar->oldLines, at, oldEnd, oldBare, n);
+    if (!emitRunU16(ar, (uint16_t)'=', ar->oldText, ar->oldLines, at, oldEnd, oldBare, n)) return false;
   }
+  return true;
 }
 
 // --- raw JSON patch emission (fast path) ---
-// Emits the patch as a JSON string literal directly into ar->out: the raw
+// Emits the patch as a JSON string literal directly into g_output: the raw
 // line slices are memcpy'd (already JSON-escaped), so there is no
 // unescaping or re-escaping. A real newline in the patch is written as the
 // two bytes \ n; a bare last line is followed by % \ n.
 
-static void outBytes(Arena *ar, const uint8_t *b, size_t n) {
-  ar->out = (uint8_t *)growBuf(ar->out, &ar->outCap, ar->outLen + n, 1);
-  memcpy(ar->out + ar->outLen, b, n);
-  ar->outLen += n;
-}
-
-static void outByte(Arena *ar, uint8_t c) { outBytes(ar, &c, 1); }
-
-static void outAscii(Arena *ar, const char *s) { outBytes(ar, (const uint8_t *)s, strlen(s)); }
-
-static void outInt(Arena *ar, int32_t v) {
-  char buf[16];
-  int len = 0;
-  if (v == 0) {
-    outByte(ar, (uint8_t)'0');
-    return;
-  }
-  while (v > 0) {
-    buf[len++] = (char)('0' + (v % 10));
-    v /= 10;
-  }
-  while (len > 0) outByte(ar, (uint8_t)buf[--len]);
-}
-
 // Emit one patch run as JSON: op + raw slices, each line followed by \n
 // (escaped), and a bare last line followed by % \n.
-static void emitRunRaw(Arena *ar, uint8_t op, const uint8_t *span, const RawLine *lines,
+static bool emitRunRaw(Arena *ar, uint8_t op, const uint8_t *span, const RawLine *lines,
                        int32_t a, int32_t b, bool textBare, int32_t totalLines) {
-  if (b <= a) return;
+  if (b <= a) return true;
   for (int32_t i = a; i < b; i++) {
-    outByte(ar, op);
+    if (!outByte(op)) return false;
     const RawLine *ln = &lines[i];
-    outBytes(ar, span + ln->start, ln->len);
-    outByte(ar, (uint8_t)'\\');
-    outByte(ar, (uint8_t)'n');
+    if (!outBytes(span + ln->start, ln->len)) return false;
+    if (!outByte((uint8_t)'\\')) return false;
+    if (!outByte((uint8_t)'n')) return false;
   }
   if (textBare && b == totalLines) {
-    outByte(ar, (uint8_t)'%');
-    outByte(ar, (uint8_t)'\\');
-    outByte(ar, (uint8_t)'n');
+    if (!outByte((uint8_t)'%')) return false;
+    if (!outByte((uint8_t)'\\')) return false;
+    if (!outByte((uint8_t)'n')) return false;
   }
+  return true;
 }
 
-static void buildPatchRaw(Arena *ar, const uint8_t *oldSpan, const uint8_t *newSpan,
+static bool buildPatchRaw(Arena *ar, const uint8_t *oldSpan, const uint8_t *newSpan,
                           int32_t n, int32_t m, const Run *runs, size_t nRuns) {
   int32_t deleted = 0, inserted = 0;
   int32_t nHunks = computeHunks(ar, runs, nRuns, &deleted, &inserted);
-  outByte(ar, (uint8_t)'"');
-  outAscii(ar, "makefun-diff/1 old=");
-  outInt(ar, n);
-  outAscii(ar, " new=");
-  outInt(ar, m);
-  outAscii(ar, " hunks=");
-  outInt(ar, nHunks);
-  outAscii(ar, " deleted=");
-  outInt(ar, deleted);
-  outAscii(ar, " inserted=");
-  outInt(ar, inserted);
-  outByte(ar, (uint8_t)'\\');
-  outByte(ar, (uint8_t)'n');
+  if (nHunks < 0) return false;
+  if (!outByte((uint8_t)'"')) return false;
+  if (!outAscii("makefun-diff/1 old=")) return false;
+  if (!outInt(n)) return false;
+  if (!outAscii(" new=")) return false;
+  if (!outInt(m)) return false;
+  if (!outAscii(" hunks=")) return false;
+  if (!outInt(nHunks)) return false;
+  if (!outAscii(" deleted=")) return false;
+  if (!outInt(deleted)) return false;
+  if (!outAscii(" inserted=")) return false;
+  if (!outInt(inserted)) return false;
+  if (!outByte((uint8_t)'\\')) return false;
+  if (!outByte((uint8_t)'n')) return false;
 
   bool oldBare = n > 0 && ar->oldRLines[n - 1].bare != 0;
   bool newBare = m > 0 && ar->newRLines[m - 1].bare != 0;
@@ -1240,27 +1376,28 @@ static void buildPatchRaw(Arena *ar, const uint8_t *oldSpan, const uint8_t *newS
     int32_t after = n - (last->o + last->dels) < CONTEXT ? n - (last->o + last->dels) : CONTEXT;
     int32_t oldEnd = last->o + last->dels + after;
     int32_t newEnd = last->p + last->ins + after;
-    outAscii(ar, "@ ");
-    outInt(ar, oldStart + 1);
-    outByte(ar, (uint8_t)' ');
-    outInt(ar, oldEnd - oldStart);
-    outByte(ar, (uint8_t)' ');
-    outInt(ar, newStart + 1);
-    outByte(ar, (uint8_t)' ');
-    outInt(ar, newEnd - newStart);
-    outByte(ar, (uint8_t)'\\');
-    outByte(ar, (uint8_t)'n');
+    if (!outAscii("@ ")) return false;
+    if (!outInt(oldStart + 1)) return false;
+    if (!outByte((uint8_t)' ')) return false;
+    if (!outInt(oldEnd - oldStart)) return false;
+    if (!outByte((uint8_t)' ')) return false;
+    if (!outInt(newStart + 1)) return false;
+    if (!outByte((uint8_t)' ')) return false;
+    if (!outInt(newEnd - newStart)) return false;
+    if (!outByte((uint8_t)'\\')) return false;
+    if (!outByte((uint8_t)'n')) return false;
     int32_t at = oldStart;
     for (int32_t ci = cs; ci < ce; ci++) {
       const Change *c = &ar->changes[ci];
-      emitRunRaw(ar, (uint8_t)'=', oldSpan, ar->oldRLines, at, c->o, oldBare, n);
-      emitRunRaw(ar, (uint8_t)'-', oldSpan, ar->oldRLines, c->o, c->o + c->dels, oldBare, n);
-      emitRunRaw(ar, (uint8_t)'+', newSpan, ar->newRLines, c->p, c->p + c->ins, newBare, m);
+      if (!emitRunRaw(ar, (uint8_t)'=', oldSpan, ar->oldRLines, at, c->o, oldBare, n)) return false;
+      if (!emitRunRaw(ar, (uint8_t)'-', oldSpan, ar->oldRLines, c->o, c->o + c->dels, oldBare, n)) return false;
+      if (!emitRunRaw(ar, (uint8_t)'+', newSpan, ar->newRLines, c->p, c->p + c->ins, newBare, m)) return false;
       at = c->o + c->dels;
     }
-    emitRunRaw(ar, (uint8_t)'=', oldSpan, ar->oldRLines, at, oldEnd, oldBare, n);
+    if (!emitRunRaw(ar, (uint8_t)'=', oldSpan, ar->oldRLines, at, oldEnd, oldBare, n)) return false;
   }
-  outByte(ar, (uint8_t)'"');
+  if (!outByte((uint8_t)'"')) return false;
+  return true;
 }
 
 // ---- top level (fallback, UTF-16) ----
@@ -1280,11 +1417,11 @@ static bool runDiffU16(Arena *ar, const uint16_t *oldText, size_t oldLen, const 
   ar->patchLen = 0;
   if (oldLen == newLen && (oldLen == 0 || memcmp(oldText, newText, oldLen * sizeof(uint16_t)) == 0)) {
     int32_t n = countLinesU16(oldText, oldLen);
-    patchAscii(ar, "makefun-diff/1 old=");
-    patchInt(ar, n);
-    patchAscii(ar, " new=");
-    patchInt(ar, n);
-    patchAscii(ar, " hunks=0 deleted=0 inserted=0\n");
+    if (!patchAscii("makefun-diff/1 old=")) return false;
+    if (!patchInt(n)) return false;
+    if (!patchAscii(" new=")) return false;
+    if (!patchInt(n)) return false;
+    if (!patchAscii(" hunks=0 deleted=0 inserted=0\n")) return false;
     return true;
   }
 
@@ -1312,22 +1449,18 @@ static bool runDiffU16(Arena *ar, const uint16_t *oldText, size_t oldLen, const 
   int32_t sufL = (int32_t)(countNewlinesU16(oldText + sufStart, sufLenU) +
                            ((sufLenU > 0 && oldText[oldLen - 1] != 0x000A) ? 1 : 0));
 
-  splitLinesInto(oldText, oldLen, &ar->oldLines, &ar->oldLinesLen, &ar->oldLinesCap);
-  splitLinesInto(newText, newLen, &ar->newLines, &ar->newLinesLen, &ar->newLinesCap);
+  if (!splitLinesInto(oldText, oldLen, &ar->oldLines, &ar->oldLinesLen, &ar->oldLinesCap)) return false;
+  if (!splitLinesInto(newText, newLen, &ar->newLines, &ar->newLinesLen, &ar->newLinesCap)) return false;
   int32_t n = (int32_t)ar->oldLinesLen;
   int32_t m = (int32_t)ar->newLinesLen;
   if (preL + sufL > n) sufL = n - preL;
   if (preL + sufL > m) sufL = m - preL;
   if (sufL < 0) sufL = 0;
-  bool oldBare = n > 0 && ar->oldLines[n - 1].bare != 0;
-  bool newBare = m > 0 && ar->newLines[m - 1].bare != 0;
-  (void)oldBare;
-  (void)newBare;
   int32_t oLo = preL;
   int32_t oHi = n - sufL;
   int32_t nLo = preL;
   int32_t nHi = m - sufL;
-  internMiddleU16(ar, oLo, oHi, nLo, nHi);
+  if (!internMiddleU16(ar, oLo, oHi, nLo, nHi)) return false;
   int32_t nMid = oHi - oLo;
   int32_t mMid = nHi - nLo;
 
@@ -1343,13 +1476,13 @@ static bool runDiffU16(Arena *ar, const uint16_t *oldText, size_t oldLen, const 
   int32_t b0 = idPre;
   int32_t b1 = mMid - idSuf;
   int32_t base = preL + idPre;
-  AnchorResult anchors = solidAnchors(ar, ar->oldIds, ar->newIds, a0, a1, b0, b1, ar->distinct);
+  AnchorResult anchors;
+  if (!solidAnchors(ar, ar->oldIds, ar->newIds, a0, a1, b0, b1, ar->distinct, &anchors)) return false;
   int32_t dUpper = (a1 - a0) + (b1 - b0) - 2 * anchors.lisLen;
 
   ar->runsLen = 0;
-  if (base > 0) pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, base);
+  if (base > 0 && !pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, base)) return false;
   {
-    // Coalesce consecutive anchors into single keep runs.
     int32_t pa = a0, pb = b0;
     int32_t i = 0;
     while (i < anchors.count) {
@@ -1362,7 +1495,7 @@ static bool runDiffU16(Arena *ar, const uint16_t *oldText, size_t oldLen, const 
         runLen++;
       if (ar->runsLen > 0 && ar->runs[ar->runsLen - 1].kind == 0)
         ar->runs[ar->runsLen - 1].count += runLen;
-      else pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, runLen);
+      else if (!pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, runLen)) return false;
       pa = x + runLen;
       pb = y + runLen;
       i += runLen;
@@ -1372,7 +1505,7 @@ static bool runDiffU16(Arena *ar, const uint16_t *oldText, size_t oldLen, const 
   int32_t sufTotal = sufL + idSuf;
   if (sufTotal > 0) {
     if (ar->runsLen > 0 && ar->runs[ar->runsLen - 1].kind == 0) ar->runs[ar->runsLen - 1].count += sufTotal;
-    else pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, sufTotal);
+    else if (!pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, sufTotal)) return false;
   }
 
   int32_t anchorD = 0;
@@ -1381,9 +1514,7 @@ static bool runDiffU16(Arena *ar, const uint16_t *oldText, size_t oldLen, const 
   }
   if (anchorD <= 700) {
     ar->runs2Len = 0;
-    if (base > 0) pushRun(&ar->runs2, &ar->runs2Len, &ar->runs2Cap, 0, base);
-    // Run the exact Myers on the whole middle into runs2. appendSegmentRuns
-    // appends to ar->runs, so swap the buffers around the call.
+    if (base > 0 && !pushRun(&ar->runs2, &ar->runs2Len, &ar->runs2Cap, 0, base)) return false;
     Run *saveRuns = ar->runs;
     size_t saveLen = ar->runsLen, saveCap = ar->runsCap;
     ar->runs = ar->runs2;
@@ -1400,14 +1531,12 @@ static bool runDiffU16(Arena *ar, const uint16_t *oldText, size_t oldLen, const 
     if (sufTotal > 0) {
       if (ar->runs2Len > 0 && ar->runs2[ar->runs2Len - 1].kind == 0)
         ar->runs2[ar->runs2Len - 1].count += sufTotal;
-      else pushRun(&ar->runs2, &ar->runs2Len, &ar->runs2Cap, 0, sufTotal);
+      else if (!pushRun(&ar->runs2, &ar->runs2Len, &ar->runs2Cap, 0, sufTotal)) return false;
     }
-    buildPatchU16(ar, n, m, ar->runs2, ar->runs2Len);
-    return true;
+    return buildPatchU16(ar, n, m, ar->runs2, ar->runs2Len);
   }
 
-  buildPatchU16(ar, n, m, ar->runs, ar->runsLen);
-  return true;
+  return buildPatchU16(ar, n, m, ar->runs, ar->runsLen);
 }
 
 // ---- top level (fast path, raw JSON) ----
@@ -1420,29 +1549,27 @@ static bool endsWithRealNewline(const uint8_t *s, size_t len) {
 }
 
 // Diff one case on raw JSON spans. Emits the patch as a JSON string literal
-// into ar->out (the caller adds ',' / '[' / ']' around it).
+// into g_output (the caller adds ',' / '[' / ']' around it).
 // Returns 1 on success, 0 when the case needs the fallback path (forbidden
 // escape), -1 on internal failure (caller falls back to JS).
 static int runDiffRaw(Arena *ar, const uint8_t *oldSpan, size_t oldLen, const uint8_t *newSpan,
                       size_t newLen) {
-  // Identical texts (raw bytes equal => decoded texts equal, canonical).
   if (oldLen == newLen && (oldLen == 0 || memcmp(oldSpan, newSpan, oldLen) == 0)) {
     size_t nl = countRealNewlinesRaw(oldSpan, 0, oldLen);
     bool bare = oldLen > 0 && !endsWithRealNewline(oldSpan, oldLen);
     int32_t n = (int32_t)nl + (bare ? 1 : 0);
-    outByte(ar, (uint8_t)'"');
-    outAscii(ar, "makefun-diff/1 old=");
-    outInt(ar, n);
-    outAscii(ar, " new=");
-    outInt(ar, n);
-    outAscii(ar, " hunks=0 deleted=0 inserted=0");
-    outByte(ar, (uint8_t)'\\');
-    outByte(ar, (uint8_t)'n');
-    outByte(ar, (uint8_t)'"');
+    if (!outByte((uint8_t)'"')) return -1;
+    if (!outAscii("makefun-diff/1 old=")) return -1;
+    if (!outInt(n)) return -1;
+    if (!outAscii(" new=")) return -1;
+    if (!outInt(n)) return -1;
+    if (!outAscii(" hunks=0 deleted=0 inserted=0")) return -1;
+    if (!outByte((uint8_t)'\\')) return -1;
+    if (!outByte((uint8_t)'n')) return -1;
+    if (!outByte((uint8_t)'"')) return -1;
     return 1;
   }
 
-  // Scan both spans into raw lines; a forbidden escape routes to fallback.
   bool oldBare = false, newBare = false;
   if (!scanRawSpan(oldSpan, oldLen, &ar->oldRLines, &ar->oldRLinesLen, &ar->oldRLinesCap, &oldBare))
     return 0;
@@ -1451,7 +1578,6 @@ static int runDiffRaw(Arena *ar, const uint8_t *oldSpan, size_t oldLen, const ui
   int32_t n = (int32_t)ar->oldRLinesLen;
   int32_t m = (int32_t)ar->newRLinesLen;
 
-  // Raw-byte common prefix, rounded down to a line boundary.
   size_t minLen = oldLen < newLen ? oldLen : newLen;
   size_t P = commonPrefixRaw(oldSpan, newSpan, minLen);
   size_t prefixBytes = lastRealNewlineEnd(oldSpan, 0, P);
@@ -1463,7 +1589,6 @@ static int runDiffRaw(Arena *ar, const uint8_t *oldSpan, size_t oldLen, const ui
     else break;
   }
 
-  // Raw-byte common suffix, rounded forward to a line boundary in each text.
   size_t S = commonSuffixRaw(oldSpan, oldLen, newSpan, newLen);
   size_t sufStartOld = firstRealNewlineEnd(oldSpan, oldLen - S, oldLen);
   size_t sufStartNew = firstRealNewlineEnd(newSpan, newLen - S, newLen);
@@ -1480,8 +1605,6 @@ static int runDiffRaw(Arena *ar, const uint8_t *oldSpan, size_t oldLen, const ui
       sufL = 0;
     }
   }
-  // Clamp: the suffix must not overlap the prefix (the id-level strip below
-  // reclaims any real suffix the byte rounding missed).
   if (sufStartOld < prefixBytes) {
     sufStartOld = oldLen;
     sufStartNew = newLen;
@@ -1492,16 +1615,14 @@ static int runDiffRaw(Arena *ar, const uint8_t *oldSpan, size_t oldLen, const ui
   if (sufL < 0) sufL = 0;
   (void)sufStartNew;
 
-  // Intern only the middle.
   int32_t oLo = preL;
   int32_t oHi = n - sufL;
   int32_t nLo = preL;
   int32_t nHi = m - sufL;
-  internMiddleRaw(ar, oldSpan, newSpan, oLo, oHi, nLo, nHi);
+  if (!internMiddleRaw(ar, oldSpan, newSpan, oLo, oHi, nLo, nHi)) return -1;
   int32_t nMid = oHi - oLo;
   int32_t mMid = nHi - nLo;
 
-  // Id-level strip on the middle (catches what byte rounding missed).
   int32_t idPre = 0;
   while (idPre < nMid && idPre < mMid && ar->oldIds[idPre] == ar->newIds[idPre]) idPre++;
   int32_t idSuf = 0;
@@ -1514,15 +1635,13 @@ static int runDiffRaw(Arena *ar, const uint8_t *oldSpan, size_t oldLen, const ui
   int32_t b0 = idPre;
   int32_t b1 = mMid - idSuf;
   int32_t base = preL + idPre;
-  AnchorResult anchors = solidAnchors(ar, ar->oldIds, ar->newIds, a0, a1, b0, b1, ar->distinct);
+  AnchorResult anchors;
+  if (!solidAnchors(ar, ar->oldIds, ar->newIds, a0, a1, b0, b1, ar->distinct, &anchors)) return -1;
   int32_t dUpper = (a1 - a0) + (b1 - b0) - 2 * anchors.lisLen;
 
   ar->runsLen = 0;
-  if (base > 0) pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, base);
+  if (base > 0 && !pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, base)) return -1;
   {
-    // Coalesce consecutive anchors into single keep runs: the segments
-    // between anchor runs are the only Myers segments, so the number of
-    // segment calls drops from (#anchors + 1) to (#anchor-runs + 1).
     int32_t pa = a0, pb = b0;
     int32_t i = 0;
     while (i < anchors.count) {
@@ -1535,7 +1654,7 @@ static int runDiffRaw(Arena *ar, const uint8_t *oldSpan, size_t oldLen, const ui
         runLen++;
       if (ar->runsLen > 0 && ar->runs[ar->runsLen - 1].kind == 0)
         ar->runs[ar->runsLen - 1].count += runLen;
-      else pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, runLen);
+      else if (!pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, runLen)) return -1;
       pa = x + runLen;
       pb = y + runLen;
       i += runLen;
@@ -1545,7 +1664,7 @@ static int runDiffRaw(Arena *ar, const uint8_t *oldSpan, size_t oldLen, const ui
   int32_t sufTotal = sufL + idSuf;
   if (sufTotal > 0) {
     if (ar->runsLen > 0 && ar->runs[ar->runsLen - 1].kind == 0) ar->runs[ar->runsLen - 1].count += sufTotal;
-    else pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, sufTotal);
+    else if (!pushRun(&ar->runs, &ar->runsLen, &ar->runsCap, 0, sufTotal)) return -1;
   }
 
   int32_t anchorD = 0;
@@ -1554,7 +1673,7 @@ static int runDiffRaw(Arena *ar, const uint8_t *oldSpan, size_t oldLen, const ui
   }
   if (anchorD <= 700) {
     ar->runs2Len = 0;
-    if (base > 0) pushRun(&ar->runs2, &ar->runs2Len, &ar->runs2Cap, 0, base);
+    if (base > 0 && !pushRun(&ar->runs2, &ar->runs2Len, &ar->runs2Cap, 0, base)) return -1;
     Run *saveRuns = ar->runs;
     size_t saveLen = ar->runsLen, saveCap = ar->runsCap;
     ar->runs = ar->runs2;
@@ -1571,13 +1690,13 @@ static int runDiffRaw(Arena *ar, const uint8_t *oldSpan, size_t oldLen, const ui
     if (sufTotal > 0) {
       if (ar->runs2Len > 0 && ar->runs2[ar->runs2Len - 1].kind == 0)
         ar->runs2[ar->runs2Len - 1].count += sufTotal;
-      else pushRun(&ar->runs2, &ar->runs2Len, &ar->runs2Cap, 0, sufTotal);
+      else if (!pushRun(&ar->runs2, &ar->runs2Len, &ar->runs2Cap, 0, sufTotal)) return -1;
     }
-    buildPatchRaw(ar, oldSpan, newSpan, n, m, ar->runs2, ar->runs2Len);
+    if (!buildPatchRaw(ar, oldSpan, newSpan, n, m, ar->runs2, ar->runs2Len)) return -1;
     return 1;
   }
 
-  buildPatchRaw(ar, oldSpan, newSpan, n, m, ar->runs, ar->runsLen);
+  if (!buildPatchRaw(ar, oldSpan, newSpan, n, m, ar->runs, ar->runsLen)) return -1;
   return 1;
 }
 
@@ -1631,11 +1750,12 @@ static int hexVal(uint8_t c) {
 
 // Decode a JSON string span (raw bytes between the quotes, not including
 // them) into UTF-16 code units, exactly as JSON.parse would. Returns false
-// on malformed input. out is resized to the decoded length.
+// on malformed input.
 static bool decodeJsonString(const uint8_t *s, size_t len, uint16_t **out, size_t *outLen,
                              size_t *outCap) {
-  *out = (uint16_t *)growBuf(*out, outCap, len + 1, sizeof(uint16_t));
-  uint16_t *dst = *out;
+  uint16_t *dst = (uint16_t *)growBuf(*out, outCap, len + 1, sizeof(uint16_t));
+  if (!dst) return false;
+  *out = dst;
   size_t j = 0;
   bool hasBackslash = false;
   bool hasHigh = false;
@@ -1719,10 +1839,40 @@ static bool decodeJsonString(const uint8_t *s, size_t len, uint16_t **out, size_
   return true;
 }
 
-// Skip one JSON value starting at *p (p points at the value's first byte).
-// Advances *p past it. Returns false on malformed input.
+// Find the closing quote of a JSON string: p points at the opening quote.
+// Returns the pointer just past the closing quote, or NULL if not found.
+// v128: compares 16 bytes at a time against '"' and '\\'.
+static const uint8_t *findStringEnd(const uint8_t *p, const uint8_t *end) {
+  const uint8_t *q = p + 1;
+  const v128_t quote = wasm_i8x16_splat((int8_t)0x22);
+  const v128_t bs = wasm_i8x16_splat((int8_t)0x5C);
+  while (q + 16 <= end) {
+    v128_t v = wasm_v128_load(q);
+    int mq = wasm_i8x16_bitmask(wasm_i8x16_eq(v, quote));
+    int mb = wasm_i8x16_bitmask(wasm_i8x16_eq(v, bs));
+    int both = mq | mb;
+    if (both == 0) {
+      q += 16;
+      continue;
+    }
+    unsigned bit = (unsigned)__builtin_ctz((unsigned)both);
+    const uint8_t *hit = q + bit;
+    if (mq & (1 << bit)) return hit + 1;
+    q = hit + 2;
+  }
+  while (q < end) {
+    uint8_t c = *q;
+    if (c == '\\') {
+      q += 2;
+      continue;
+    }
+    if (c == '"') return q + 1;
+    q++;
+  }
+  return NULL;
+}
+
 static bool skipJsonValue(const uint8_t **pp, const uint8_t *end);
-static const uint8_t *findStringEnd(const uint8_t *p, const uint8_t *end);
 
 static bool skipJsonString(const uint8_t **pp, const uint8_t *end) {
   const uint8_t *p = *pp;
@@ -1809,82 +1959,6 @@ static bool skipJsonValue(const uint8_t **pp, const uint8_t *end) {
   return true;
 }
 
-// Find the closing quote of a JSON string: *p points at the opening quote.
-// Returns the pointer just past the closing quote, or NULL if not found.
-// AVX2: compares 32 bytes at a time against '"' and '\\'.
-__attribute__((target("avx2"))) static const uint8_t *findStringEndAvx2(const uint8_t *p,
-                                                                        const uint8_t *end) {
-  const uint8_t *q = p + 1;
-  const __m256i quote = _mm256_set1_epi8((char)0x22);
-  const __m256i bs = _mm256_set1_epi8((char)0x5C);
-  while (q + 32 <= end) {
-    __m256i v = _mm256_loadu_si256((const __m256i *)q);
-    uint32_t mq = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, quote));
-    uint32_t mb = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, bs));
-    uint32_t both = mq | mb;
-    if (both == 0) {
-      q += 32;
-      continue;
-    }
-    unsigned bit = (unsigned)__builtin_ctz(both);
-    const uint8_t *hit = q + bit;
-    if (mq & (1u << bit)) {
-      // Closing quote.
-      return hit + 1;
-    }
-    // Backslash: skip the escape pair and resume after it.
-    q = hit + 2;
-  }
-  while (q < end) {
-    uint8_t c = *q;
-    if (c == '\\') {
-      q += 2;
-      continue;
-    }
-    if (c == '"') return q + 1;
-    q++;
-  }
-  return NULL;
-}
-
-static const uint8_t *findStringEndSse2(const uint8_t *p, const uint8_t *end) {
-  const uint8_t *q = p + 1;
-  const __m128i quote = _mm_set1_epi8((char)0x22);
-  const __m128i bs = _mm_set1_epi8((char)0x5C);
-  while (q + 16 <= end) {
-    __m128i v = _mm_loadu_si128((const __m128i *)q);
-    int mq = _mm_movemask_epi8(_mm_cmpeq_epi8(v, quote));
-    int mb = _mm_movemask_epi8(_mm_cmpeq_epi8(v, bs));
-    int both = mq | mb;
-    if (both == 0) {
-      q += 16;
-      continue;
-    }
-    unsigned bit = (unsigned)__builtin_ctz((unsigned)both);
-    const uint8_t *hit = q + bit;
-    if (mq & (1 << bit)) return hit + 1;
-    q = hit + 2;
-  }
-  while (q < end) {
-    uint8_t c = *q;
-    if (c == '\\') {
-      q += 2;
-      continue;
-    }
-    if (c == '"') return q + 1;
-    q++;
-  }
-  return NULL;
-}
-
-static const uint8_t *findStringEnd(const uint8_t *p, const uint8_t *end) {
-  initSimd();
-  return g_hasAvx2 ? findStringEndAvx2(p, end) : findStringEndSse2(p, end);
-}
-
-// Find the span of a JSON string value: *p points at the opening quote.
-// On success sets *spanStart/*spanLen (bytes between the quotes) and
-// advances *p past the closing quote.
 static bool readJsonStringSpan(const uint8_t **pp, const uint8_t *end, const uint8_t **spanStart,
                                size_t *spanLen) {
   const uint8_t *p = *pp;
@@ -1964,8 +2038,8 @@ static bool scanObjectForSpans(const uint8_t **pp, const uint8_t *end, const uin
 
 static const char kHexLower[] = "0123456789abcdef";
 
-// Append one code point as UTF-8 bytes into ar->out.
-static void appendUtf8Out(Arena *ar, uint32_t cp) {
+// Append one code point as UTF-8 bytes into g_output.
+static bool appendUtf8Out(uint32_t cp) {
   uint8_t buf[4];
   size_t n = 0;
   if (cp < 0x80) {
@@ -1983,14 +2057,14 @@ static void appendUtf8Out(Arena *ar, uint32_t cp) {
     buf[n++] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
     buf[n++] = (uint8_t)(0x80 | (cp & 0x3F));
   }
-  outBytes(ar, buf, n);
+  return outBytes(buf, n);
 }
 
 // Append a UTF-16 string as a JSON string literal (with quotes), escaped
 // exactly as V8's JSON.stringify does (well-formed: lone surrogates as
 // \uXXXX, paired surrogates as the character).
-static void appendJsonEscaped(Arena *ar, const uint16_t *s, size_t n) {
-  outByte(ar, (uint8_t)'"');
+static bool appendJsonEscaped(const uint16_t *s, size_t n) {
+  if (!outByte((uint8_t)'"')) return false;
   size_t i = 0;
   while (i < n) {
     size_t k = i;
@@ -2000,74 +2074,66 @@ static void appendJsonEscaped(Arena *ar, const uint16_t *s, size_t n) {
       k++;
     }
     if (k > i) {
-      // Bulk-copy the safe ASCII run (narrowing).
       size_t runLen = k - i;
-      ar->out = (uint8_t *)growBuf(ar->out, &ar->outCap, ar->outLen + runLen, 1);
-      for (size_t t = 0; t < runLen; t++) ar->out[ar->outLen++] = (uint8_t)s[i + t];
+      if (g_out_len + runLen > OUTPUT_CAP) return false;
+      for (size_t t = 0; t < runLen; t++) g_output[g_out_len++] = (uint8_t)s[i + t];
       i = k;
     }
     if (i >= n) break;
     uint32_t u = s[i];
     if (u == '"') {
-      outByte(ar, (uint8_t)'\\');
-      outByte(ar, (uint8_t)'"');
+      if (!outByte((uint8_t)'\\') || !outByte((uint8_t)'"')) return false;
       i++;
       continue;
     }
     if (u == '\\') {
-      outByte(ar, (uint8_t)'\\');
-      outByte(ar, (uint8_t)'\\');
+      if (!outByte((uint8_t)'\\') || !outByte((uint8_t)'\\')) return false;
       i++;
       continue;
     }
     if (u == 0x08) {
-      outByte(ar, (uint8_t)'\\');
-      outByte(ar, (uint8_t)'b');
+      if (!outByte((uint8_t)'\\') || !outByte((uint8_t)'b')) return false;
       i++;
       continue;
     }
     if (u == 0x09) {
-      outByte(ar, (uint8_t)'\\');
-      outByte(ar, (uint8_t)'t');
+      if (!outByte((uint8_t)'\\') || !outByte((uint8_t)'t')) return false;
       i++;
       continue;
     }
     if (u == 0x0A) {
-      outByte(ar, (uint8_t)'\\');
-      outByte(ar, (uint8_t)'n');
+      if (!outByte((uint8_t)'\\') || !outByte((uint8_t)'n')) return false;
       i++;
       continue;
     }
     if (u == 0x0C) {
-      outByte(ar, (uint8_t)'\\');
-      outByte(ar, (uint8_t)'f');
+      if (!outByte((uint8_t)'\\') || !outByte((uint8_t)'f')) return false;
       i++;
       continue;
     }
     if (u == 0x0D) {
-      outByte(ar, (uint8_t)'\\');
-      outByte(ar, (uint8_t)'r');
+      if (!outByte((uint8_t)'\\') || !outByte((uint8_t)'r')) return false;
       i++;
       continue;
     }
     if (u < 0x20) {
       uint8_t buf[6] = {'\\', 'u', '0', '0', (uint8_t)kHexLower[(u >> 4) & 0xF],
                         (uint8_t)kHexLower[u & 0xF]};
-      outBytes(ar, buf, 6);
+      if (!outBytes(buf, 6)) return false;
       i++;
       continue;
     }
     if (u >= 0xD800 && u <= 0xDBFF) {
       if (i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
         uint32_t cp = 0x10000 + ((u - 0xD800) << 10) + (s[i + 1] - 0xDC00);
-        appendUtf8Out(ar, cp);
+        if (!appendUtf8Out(cp)) return false;
         i += 2;
         continue;
       }
       uint8_t buf[6] = {'\\', 'u', (uint8_t)kHexLower[(u >> 12) & 0xF],
                         (uint8_t)kHexLower[(u >> 8) & 0xF], (uint8_t)kHexLower[(u >> 4) & 0xF],
                         (uint8_t)kHexLower[u & 0xF]};
-      outBytes(ar, buf, 6);
+      if (!outBytes(buf, 6)) return false;
       i++;
       continue;
     }
@@ -2075,43 +2141,65 @@ static void appendJsonEscaped(Arena *ar, const uint16_t *s, size_t n) {
       uint8_t buf[6] = {'\\', 'u', (uint8_t)kHexLower[(u >> 12) & 0xF],
                         (uint8_t)kHexLower[(u >> 8) & 0xF], (uint8_t)kHexLower[(u >> 4) & 0xF],
                         (uint8_t)kHexLower[u & 0xF]};
-      outBytes(ar, buf, 6);
+      if (!outBytes(buf, 6)) return false;
       i++;
       continue;
     }
-    appendUtf8Out(ar, u);
+    if (!appendUtf8Out(u)) return false;
     i++;
   }
-  outByte(ar, (uint8_t)'"');
+  if (!outByte((uint8_t)'"')) return false;
+  return true;
 }
 
-// Run the whole file pipeline in C: mmap input, parse cases, diff each,
-// write answers.json. Returns the case count, or -1 on failure.
-static int32_t runFileImpl(Arena *ar, const char *inputPath, const char *outputPath) {
-  int fd = open(inputPath, O_RDONLY);
-  if (fd < 0) return -1;
-  struct stat st;
-  if (fstat(fd, &st) != 0) {
-    close(fd);
-    return -1;
-  }
-  size_t len = (size_t)st.st_size;
-  const uint8_t *data = NULL;
-  if (len > 0) {
-    void *mm = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (mm == MAP_FAILED) {
-      close(fd);
-      return -1;
-    }
-    data = (const uint8_t *)mm;
-  }
-  const uint8_t *end = data + len;
+// Reset every arena buffer pointer/capacity. Called at the start of each
+// case (after the bump heap is reset) so no buffer ever points at memory
+// the bump allocator has reclaimed.
+static void arenaResetBufs(Arena *ar) {
+  ar->oldText = NULL; ar->oldTextCap = 0;
+  ar->newText = NULL; ar->newTextCap = 0;
+  ar->patch = NULL; ar->patchCap = 0;
+  ar->oldLines = NULL; ar->oldLinesCap = 0;
+  ar->newLines = NULL; ar->newLinesCap = 0;
+  ar->oldRLines = NULL; ar->oldRLinesCap = 0;
+  ar->newRLines = NULL; ar->newRLinesCap = 0;
+  ar->oldIds = NULL; ar->oldIdsCap = 0;
+  ar->newIds = NULL; ar->newIdsCap = 0;
+  ar->tab = NULL; ar->tabCap = 0;
+  ar->tabGen = NULL; ar->tabGenCap = 0;
+  ar->idInfo = NULL; ar->idInfoCap = 0;
+  ar->runs = NULL; ar->runsCap = 0;
+  ar->runs2 = NULL; ar->runs2Cap = 0;
+  ar->trace = NULL; ar->traceCap = 0;
+  ar->cntA = NULL; ar->cntACap = 0;
+  ar->cntB = NULL; ar->cntBCap = 0;
+  ar->posB = NULL; ar->posBCap = 0;
+  ar->px = NULL; ar->pxCap = 0;
+  ar->py = NULL; ar->pyCap = 0;
+  ar->bit = NULL; ar->bitCap = 0;
+  ar->lenFrom = NULL; ar->lenFromCap = 0;
+  ar->lx = NULL; ar->lxCap = 0;
+  ar->ly = NULL; ar->lyCap = 0;
+  ar->ax = NULL; ar->axCap = 0;
+  ar->ay = NULL; ar->ayCap = 0;
+  ar->changes = NULL; ar->changesCap = 0;
+  ar->hunkStart = NULL; ar->hunkCap = 0;
+}
 
+// ---- file pipeline ----
+// The host has copied the input JSON into g_input. Parse the case array,
+// diff each case, and write the JSON array of answers into g_output.
+// Returns the case count, or -1 on failure (host falls back to JS).
+static int32_t runFileImpl(int32_t inLen) {
+  Arena *ar = &g_arena;
+  const uint8_t *data = g_input;
+  const uint8_t *end = data + inLen;
   int32_t count = -1;
-  ar->outLen = 0;
-  ar->out = (uint8_t *)growBuf(ar->out, &ar->outCap, len + 1024, 1);
-  outByte(ar, (uint8_t)'[');
+  g_out_len = 0;
+  g_scratch_top = 0;
+  arenaResetBufs(ar);
 
+  if (!outByte((uint8_t)'[')) return -1;
   bool ok = false;
   do {
     const uint8_t *p = data;
@@ -2139,137 +2227,57 @@ static int32_t runFileImpl(Arena *ar, const char *inputPath, const char *outputP
       size_t oldLen = 0, newLen = 0;
       if (!scanObjectForSpans(&p, end, &oldSpan, &oldLen, &newSpan, &newLen, 0)) break;
       if (oldSpan == NULL || newSpan == NULL) break;
+      // Per-case scratch: reset the bump heap (the output buffer lives in
+      // g_output, not the scratch, so it survives the reset) and drop all
+      // buffer pointers so nothing references reclaimed memory.
+      size_t mark = bmark();
       arenaClearCase(ar);
-      if (nCases > 0) outByte(ar, (uint8_t)',');
+      arenaResetBufs(ar);
+      if (nCases > 0 && !outByte((uint8_t)',')) break;
       int r = runDiffRaw(ar, oldSpan, oldLen, newSpan, newLen);
       if (r == 1) {
-        // Patch literal already emitted into ar->out.
+        // Patch literal already emitted into g_output.
       } else if (r == 0) {
         // Fallback: decode + U16 diff + re-escape.
-        if (!decodeJsonString(oldSpan, oldLen, &ar->oldText, &ar->oldTextLen, &ar->oldTextCap)) break;
-        if (!decodeJsonString(newSpan, newLen, &ar->newText, &ar->newTextLen, &ar->newTextCap)) break;
-        if (!runDiffU16(ar, ar->oldText, ar->oldTextLen, ar->newText, ar->newTextLen)) break;
-        appendJsonEscaped(ar, ar->patch, ar->patchLen);
+        if (!decodeJsonString(oldSpan, oldLen, &ar->oldText, &ar->oldTextLen, &ar->oldTextCap)) { breset(mark); break; }
+        if (!decodeJsonString(newSpan, newLen, &ar->newText, &ar->newTextLen, &ar->newTextCap)) { breset(mark); break; }
+        if (!runDiffU16(ar, ar->oldText, ar->oldTextLen, ar->newText, ar->newTextLen)) { breset(mark); break; }
+        if (!appendJsonEscaped(ar->patch, ar->patchLen)) { breset(mark); break; }
       } else {
+        breset(mark);
         break;
       }
+      breset(mark);
       nCases++;
     }
     if (!ok) break;
     count = nCases;
   } while (false);
 
-  if (len > 0 && data != NULL) munmap((void *)data, len);
-  close(fd);
   if (count < 0) return -1;
-
-  outByte(ar, (uint8_t)']');
-  int ofd = open(outputPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if (ofd < 0) return -1;
-  size_t written = 0;
-  while (written < ar->outLen) {
-    ssize_t w = write(ofd, ar->out + written, ar->outLen - written);
-    if (w <= 0) {
-      close(ofd);
-      return -1;
-    }
-    written += (size_t)w;
-  }
-  close(ofd);
+  if (!outByte((uint8_t)']')) return -1;
   return count;
 }
 
-// ---- N-API binding ----
+// ---- exports (the host calls these) ----
 
-static _Thread_local Arena g_arena;
-
-static napi_value RunDiff(napi_env env, napi_callback_info info) {
-  size_t argc = 1;
-  napi_value argv[1];
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok) return NULL;
-  if (argc < 1) {
-    napi_throw_type_error(env, NULL, "makefun-diff: the input is { old, new }, two strings");
-    return NULL;
-  }
-  napi_value input = argv[0];
-  napi_valuetype t = napi_undefined;
-  napi_typeof(env, input, &t);
-  if (t != napi_object) {
-    napi_throw_type_error(env, NULL, "makefun-diff: the input is { old, new }, two strings");
-    return NULL;
-  }
-  napi_value oldVal = NULL, newVal = NULL;
-  napi_get_named_property(env, input, "old", &oldVal);
-  napi_get_named_property(env, input, "new", &newVal);
-  napi_typeof(env, oldVal, &t);
-  if (t != napi_string) {
-    napi_throw_type_error(env, NULL, "makefun-diff: the input is { old, new }, two strings");
-    return NULL;
-  }
-  napi_typeof(env, newVal, &t);
-  if (t != napi_string) {
-    napi_throw_type_error(env, NULL, "makefun-diff: the input is { old, new }, two strings");
-    return NULL;
-  }
-  size_t oldLen = 0, newLen = 0;
-  napi_get_value_string_utf16(env, oldVal, NULL, 0, &oldLen);
-  napi_get_value_string_utf16(env, newVal, NULL, 0, &newLen);
-  Arena *ar = &g_arena;
-  ar->oldText = (uint16_t *)growBuf(ar->oldText, &ar->oldTextCap, oldLen + 1, sizeof(uint16_t));
-  ar->newText = (uint16_t *)growBuf(ar->newText, &ar->newTextCap, newLen + 1, sizeof(uint16_t));
-  napi_get_value_string_utf16(env, oldVal, (char16_t *)ar->oldText, oldLen + 1, &oldLen);
-  napi_get_value_string_utf16(env, newVal, (char16_t *)ar->newText, newLen + 1, &newLen);
-  ar->oldTextLen = oldLen;
-  ar->newTextLen = newLen;
-  arenaClearCase(ar);
-  if (!runDiffU16(ar, ar->oldText, oldLen, ar->newText, newLen)) {
-    napi_throw_error(env, NULL, "makefun-diff: native search failed");
-    return NULL;
-  }
-  napi_value result = NULL;
-  napi_create_string_utf16(env, (const char16_t *)ar->patch, ar->patchLen, &result);
-  return result;
+__attribute__((export_name("input_ptr"))) uint32_t input_ptr(void) {
+  return (uint32_t)(uintptr_t)g_input;
 }
 
-static napi_value RunFile(napi_env env, napi_callback_info info) {
-  size_t argc = 2;
-  napi_value argv[2];
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok) return NULL;
-  if (argc < 2) {
-    napi_throw_type_error(env, NULL, "runFile(inputPath, outputPath)");
-    return NULL;
-  }
-  size_t inLen = 0, outLen = 0;
-  napi_get_value_string_utf8(env, argv[0], NULL, 0, &inLen);
-  napi_get_value_string_utf8(env, argv[1], NULL, 0, &outLen);
-  char *inPath = (char *)malloc(inLen + 1);
-  char *outPath = (char *)malloc(outLen + 1);
-  if (!inPath || !outPath) {
-    free(inPath);
-    free(outPath);
-    napi_throw_error(env, NULL, "makefun-diff: out of memory");
-    return NULL;
-  }
-  napi_get_value_string_utf8(env, argv[0], inPath, inLen + 1, &inLen);
-  napi_get_value_string_utf8(env, argv[1], outPath, outLen + 1, &outLen);
-  Arena *ar = &g_arena;
-  int32_t n = runFileImpl(ar, inPath, outPath);
-  free(inPath);
-  free(outPath);
-  if (n < 0) {
-    napi_throw_error(env, NULL, "makefun-diff: runFile failed");
-    return NULL;
-  }
-  napi_value result = NULL;
-  napi_create_int32(env, n, &result);
-  return result;
+__attribute__((export_name("input_cap"))) uint32_t input_cap(void) {
+  return INPUT_CAP;
 }
 
-NAPI_MODULE_INIT() {
-  napi_property_descriptor desc[] = {
-      {"run", NULL, RunDiff, NULL, NULL, NULL, napi_default, NULL},
-      {"runFile", NULL, RunFile, NULL, NULL, NULL, napi_default, NULL},
-  };
-  napi_define_properties(env, exports, 2, desc);
-  return exports;
+__attribute__((export_name("output_ptr"))) uint32_t output_ptr(void) {
+  return (uint32_t)(uintptr_t)g_output;
+}
+
+__attribute__((export_name("output_len"))) uint32_t output_len(void) {
+  return (uint32_t)g_out_len;
+}
+
+__attribute__((export_name("run_file"))) int32_t run_file(int32_t in_len) {
+  if (in_len < 0 || (uint32_t)in_len > INPUT_CAP) return -1;
+  return runFileImpl(in_len);
 }
