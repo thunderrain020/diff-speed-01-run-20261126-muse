@@ -12,7 +12,7 @@
 import { setFlagsFromString } from 'node:v8';
 import { openSync, fstatSync, readSync, writeSync, closeSync } from 'node:fs';
 
-import { WASM_BYTES } from './src/wasm_bytes.js';
+import { WASM_BASE64 } from './src/wasm_bytes.js';
 
 // V8's incremental marking off, set before the WASM module is compiled so
 // all of its work runs under it (the house baseline runs with
@@ -34,7 +34,7 @@ const outPath = joinPath(OUTPUT_DIR, 'answers.json');
 
 // Instantiate the inline WASM engine (its memory is pre-sized by the
 // module's static regions, so no memory.grow ever fires).
-const mod = new WebAssembly.Module(WASM_BYTES);
+const mod = new WebAssembly.Module(Buffer.from(WASM_BASE64, 'base64'));
 const inst = new WebAssembly.Instance(mod, {});
 const ex = inst.exports as {
   memory: WebAssembly.Memory;

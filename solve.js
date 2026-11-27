@@ -10,7 +10,7 @@
 
 import { readFileSync, writeFileSync } from 'node:fs';
 
-import { WASM_BYTES } from './src/wasm_bytes.js';
+import { WASM_BASE64 } from './src/wasm_bytes.js';
 import { internLines } from './src/lines.js';
 import { solidAnchors } from './src/anchors.js';
 import { appendSegmentRuns } from './src/myers.js';
@@ -24,7 +24,7 @@ function wasmEngine() {
   if (wasm !== null) return wasm;
   if (wasmFailed) return null;
   try {
-    const mod = new WebAssembly.Module(WASM_BYTES);
+    const mod = new WebAssembly.Module(Buffer.from(WASM_BASE64, 'base64'));
     const inst = new WebAssembly.Instance(mod, {});
     const ex = inst.exports;
     if (!ex || !ex.memory || typeof ex.run_file !== 'function') throw new Error('bad wasm exports');
